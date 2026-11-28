@@ -141,8 +141,8 @@ What runs compiled:
   group-by, printing) and `linalg` (matrices, solvers, formatting), whose
   APIs pass numbers, strings, handles, cons lists and by-value records.
 - Turmeric wrappers in those spices over private C helpers.
-- A cell's `defn` or `fn` literal passed to a `^fat` callback parameter
-  whose signature is numbers, handles and records -- signal's
+- A cell's `defn` or `fn` literal passed to a callback parameter, `^fat`
+  or plain, whose signature is numbers, handles and records -- signal's
   `buffer-render` sampling a cell's function, say. The compiled code calls
   back into the session.
 
