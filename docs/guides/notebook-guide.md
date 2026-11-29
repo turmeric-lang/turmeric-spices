@@ -141,29 +141,37 @@ What runs compiled:
   group-by, printing) and `linalg` (matrices, solvers, formatting), whose
   APIs pass numbers, strings, handles, cons lists and by-value records.
 - Turmeric wrappers in those spices over private C helpers.
+- `plot`, whose renderers are `AnyRenderer` values -- a cell holds the
+  one a constructor returns and hands it back in the `(Vec AnyRenderer)`
+  it plots -- and whose data arrives as `(Vec Point)`, `(Vec Bar)`,
+  `(Vec float)` and the like.
 - A cell's `defn` or `fn` literal passed to a callback parameter, `^fat`
-  or plain, whose signature is numbers, handles and records -- signal's
-  `buffer-render` sampling a cell's function, say. The compiled code calls
-  back into the session.
+  or plain, whose signature is numbers, handles and records -- plot's
+  `function` drawing a cell's function, or signal's `buffer-render`
+  sampling one. The compiled code calls back into the session.
 
-A function that takes or returns a record (linalg's `mat`), or takes a
-callback, is callable once its module is imported in the session -- the
-import is where the layout and the callback's signature come from -- which
-a cell does anyway to use the name.
+A function that takes or returns a record (linalg's `mat`) or a `(Vec T)`,
+or takes a callback, is callable once its module is imported in the
+session -- the import is where the layout, the element type and the
+callback's signature come from -- which a cell does anyway to use the name.
+A vec of numbers, strings, handles or renderers is the cell's own vec on
+both sides; a vec of records (`Point`, `Bar`) is copied into compiled code
+at the call, so a point pushed after `points` was called is not in that
+plot.
 
 What still cannot:
 
-- `plot`, since its typed API: its renderers are `AnyRenderer` values and
-  its data arrives as `(Vec Point)` and the like, and neither crosses into
-  compiled code from a session yet, so the calls run interpreted and stop
-  at plot's first C body. Tracked as turmeric's
-  `docs/reported/plot-typed-api-has-no-ffi-shim.md`.
+- `open` on an `AnyRenderer` a plot constructor returned. The cell holds
+  the compiled box, which only compiled code can open; the interpreter
+  computes with the box's address rather than refusing (turmeric's
+  `docs/reported/interp-open-of-compiled-existential-is-silent.md`).
 - An inline-C `defn` written in a cell itself, beyond the interpreter's
   few simple shapes. Build such values with `cons` and `float->bits`
   (`(load "stdlib/bits.tur")`) instead -- the example notebooks do.
 
 The history is turmeric's
-`docs/archive/notebook-cells-cannot-call-inline-c-spices.md`.
+`docs/archive/notebook-cells-cannot-call-inline-c-spices.md` and
+`docs/archive/plot-typed-api-has-no-ffi-shim.md`.
 
 Example -- load a CSV and print its shape:
 
