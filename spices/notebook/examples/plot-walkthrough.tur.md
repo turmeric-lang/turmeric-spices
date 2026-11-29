@@ -11,30 +11,28 @@ inline (TUI, HTML, or markdown render).
 
 Plot y = x^2 over [-2, 2]. The `function` renderer takes a typed callback
 (a `(fn [float] float)`), a domain, a sample count, a line style, and a
-label.
+label. The cell's own `defn` is the callback: plot's compiled code calls
+back into the notebook session for each sample.
 
-> This cell is not evaluated (`eval=false`). Handing a cell's `defn` to
-> compiled code as a callback works, but `function` returns an `AnyRenderer`,
-> which a notebook session cannot take from plot's compiled image yet --
-> nor can the cells below, for the same reason (turmeric's
-> `docs/reported/plot-typed-api-has-no-ffi-shim.md`). The cell runs as
-> written in a compiled program.
+A function curve has no data of its own to fit the view to, so the cell
+sets the ranges with `plot-opts` -- width and height (0 for the default),
+title, axis labels, x-min, x-max, y-min, y-max, and the legend position.
 
-```turmeric {eval=false}
+```turmeric
 (import plot/core  :refer [plot-write-png])
 (import plot/line  :refer [function])
 (import plot/decor :refer [axes tick-grid])
-(import plot/style :refer [default-line-style default-plot-opts])
+(import plot/style :refer [default-line-style plot-opts])
 (import notebook/image :refer [image-hook-record-path])
 
-(defn quadratic [x :float] :float (* x x))
+(defn quadratic [x : float] : float (* x x))
 
 (plot-write-png
   (vec-of (tick-grid)
           (axes)
           (function quadratic -2.0 2.0 128
                     (default-line-style) "x^2"))
-  (default-plot-opts)
+  (plot-opts 0 0 "y = x^2" "x" "y" -2.0 2.0 0.0 4.0 1)
   "/tmp/nb-plot-quadratic.png")
 
 (unsafe (image-hook-record-path "/tmp/nb-plot-quadratic.png"))
@@ -108,7 +106,7 @@ first.
 (import plot/core  :refer [plot-write-png])
 (import plot/line  :refer [density])
 (import plot/decor :refer [axes tick-grid])
-(import plot/style :refer [default-line-style default-plot-opts])
+(import plot/style :refer [default-line-style plot-opts])
 (import stats/rng  :refer [rng-make])
 (import stats/dist :refer [rnorm])
 (import frame/column :refer [column-length column-float64-at])
@@ -129,7 +127,7 @@ first.
           (axes)
           (density (col->floats samples 0 (column-length samples) (:: (vec-new) (Vec float)))
                    0.0 128 (default-line-style) "density"))
-  (default-plot-opts)
+  (plot-opts 0 0 "200 draws from N(0, 1)" "x" "density" -4.0 4.0 0.0 0.5 1)
   "/tmp/nb-plot-density.png")
 
 (unsafe (image-hook-record-path "/tmp/nb-plot-density.png"))
