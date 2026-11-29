@@ -161,8 +161,10 @@ plot.
 
 What still cannot:
 
-- A cell that `open`s an `AnyRenderer` a plot constructor returned: the
-  cell holds the compiled box, which only compiled code can open.
+- `open` on an `AnyRenderer` a plot constructor returned. The cell holds
+  the compiled box, which only compiled code can open; the interpreter
+  computes with the box's address rather than refusing (turmeric's
+  `docs/reported/interp-open-of-compiled-existential-is-silent.md`).
 - An inline-C `defn` written in a cell itself, beyond the interpreter's
   few simple shapes. Build such values with `cons` and `float->bits`
   (`(load "stdlib/bits.tur")`) instead -- the example notebooks do.
