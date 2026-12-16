@@ -129,6 +129,12 @@ expect_reject manifold-section-leak.tur TUR-E0100 \
 expect_reject manifold-section-used-after-extrude.tur TUR-E0101 \
   'linear value '\''r'\'' used after being consumed' \
   'a CrossSection is gone once extrude has taken it'
+expect_reject manifold-solid-pair-one-field.tur TUR-E0100 \
+  "drops its field 'second' of linear type Solid" \
+  'reading one half of a SolidPair drops the other'
+expect_reject manifold-ray-hits-leak.tur TUR-E0100 \
+  'linear value '"'"'h'"'"' dropped without being consumed' \
+  'the hits of a ray cast must be freed'
 
 echo "1..$n"
 if [ "$fail" -ne 0 ]; then

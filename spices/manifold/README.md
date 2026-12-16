@@ -4,8 +4,9 @@ Solid modeling for Turmeric: constructive solid geometry on meshes that are
 guaranteed to stay manifold (watertight, no self-intersections), wrapping
 [Manifold](https://github.com/elalish/manifold) through its C API.
 
-> **Status: 0.4.0, pre-1.0.** Primitives, booleans, transforms, hulls,
-> queries, batch operations, typed errors, meshes, STL and OBJ files, and 2D
+> **Status: 0.5.0, pre-1.0.** Primitives, booleans, transforms, hulls,
+> splits, Minkowski sums, refinement and smoothing, queries and ray casts,
+> batch operations, typed errors, meshes, STL and OBJ files, and 2D
 > cross-sections with extrude, revolve, slice and project. Level sets and a
 > raylib viewer are not here yet. Built and tested on Linux x86-64 and macOS
 > arm64.
@@ -75,8 +76,9 @@ the compiler checks that every solid you bind is consumed exactly once.
 | Kind | Functions | What happens to a `Solid` argument |
 |---|---|---|
 | Constructors | `cube` `cylinder` `sphere` `tetrahedron` `empty-solid` | none taken; returns a fresh one |
-| Operations | `union` `difference` `intersection` `translate` `rotate` `scale` `mirror` `hull` `decompose` | **consumed**; returns a fresh one |
-| Queries | `volume` `surface-area` `genus` `num-vert` `num-edge` `num-tri` `empty?` `solid-status` `solid-ok?` | borrowed |
+| Operations | `union` `difference` `intersection` `translate` `rotate` `scale` `mirror` `transform` `hull` `minkowski-sum` `refine` `smooth-out` `calculate-normals` `decompose` ... | **consumed**; returns a fresh one |
+| Splits | `split` `split-by-plane` | **consumed**; returns a `SolidPair` |
+| Queries | `volume` `surface-area` `genus` `num-vert` `num-edge` `num-tri` `empty?` `solid-status` `solid-ok?` `bounding-box` `min-gap` `ray-cast` ... | borrowed |
 | Copy | `solid-copy` | borrowed; returns a second handle |
 | Check | `solid-check` | consumed; handed back in `Ok`, or freed and the error returned |
 | To a mesh, to a file | `solid->mesh` `write-stl` `write-obj` | borrowed |
@@ -230,6 +232,42 @@ On the `Err` path `solid-check` has already freed the empty solid, so each
 path leaves exactly one thing to consume. Both functions force Manifold's lazy
 evaluation (see "Threading"), so they are where a long chain of booleans
 spends its time. `SolidError` and `error-name` live in `manifold/error`.
+
+## More operations
+
+| Group | Functions |
+|---|---|
+| Splits | `split` (inside and outside a cutter), `split-by-plane`, `trim-by-plane` |
+| Minkowski | `minkowski-sum`, `minkowski-difference` |
+| Hulls | `hull`, `hull-all`, `hull-points` (an `F64Vec` of x y z triples) |
+| Transforms | `translate` `rotate` `scale` `mirror`, and `transform` with an `Affine3` |
+| Composition | `compose` (no boolean, for parts known to be apart), `decompose`, `as-original`, `original-id` |
+| Refinement | `refine`, `refine-to-length`, `refine-to-tolerance`, `simplify`, `set-tolerance` |
+| Smoothing | `smooth-out`, then a `refine`: the surface curves only when it is refined |
+| Properties | `calculate-normals` (a renderer's vertex normals), `smooth-by-normals`, `calculate-curvature`, `num-prop`, `num-prop-vert` |
+| Queries | `bounding-box` (a `Box3`), `epsilon`, `tolerance`, `min-gap` |
+| Rays | `ray-cast` returns a linear `RayHits`, nearest first: `ray-hits-len`, `ray-hit`, `ray-hits-free` |
+| Circle quality (`manifold/quality`) | `set-circular-segments!` and friends: what a segment count of 0 means |
+
+A split returns both halves in a linear `SolidPair`. Take it apart with
+`match`; reading one field would drop the other, and is `TUR-E0100`:
+
+```turmeric
+(match (split-by-plane (cube 2.5 2.5 2.5 true) 0.0 0.0 1.0 0.25)
+  (SolidPair top bottom) (do (solid-free bottom)
+                             top))
+```
+
+```sweet-exp
+(match split-by-plane(cube(2.5 2.5 2.5 true) 0.0 0.0 1.0 0.25)
+  (SolidPair top bottom) (do solid-free(bottom)
+                             top))
+```
+
+After `calculate-normals`, `solid->mesh` hands out a normal with every
+vertex, turned to match every transform applied since; that is what a
+renderer wants. The circle-quality settings are process-wide state inside
+manifold: change them before building, not while another thread builds.
 
 ## 2D: cross-sections
 

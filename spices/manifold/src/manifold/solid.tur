@@ -25,8 +25,12 @@
 ;; and the node holds its own reference to what it was built from, so the
 ;; operand handles can go at once.
 (defmodule manifold/solid
-  (import manifold/types :refer [Solid])
+  (import manifold/types
+    :refer
+    [Solid SolidVec SolidPair Box3 Affine3 RayHit RayHits])
   (import manifold/error :refer [SolidError __code->solid-error])
+  (import manifold/batch :refer [solid-vec-get solid-vec-free])
+  (load "stdlib/numvec.tur")
   (export cube
     cylinder
     sphere
@@ -52,7 +56,37 @@
     empty?
     solid-status
     solid-ok?
-    solid-check)
+    solid-check
+    split
+    split-by-plane
+    trim-by-plane
+    minkowski-sum
+    minkowski-difference
+    hull-points
+    affine-identity
+    transform
+    compose
+    as-original
+    original-id
+    refine
+    refine-to-length
+    refine-to-tolerance
+    simplify
+    set-tolerance
+    smooth-out
+    smooth-by-normals
+    calculate-normals
+    calculate-curvature
+    bounding-box
+    epsilon
+    tolerance
+    num-prop
+    num-prop-vert
+    min-gap
+    ray-cast
+    ray-hits-len
+    ray-hit
+    ray-hits-free)
   ;; -------------------------------------------------------------------------
   ;; Constructors
   ;; -------------------------------------------------------------------------
@@ -572,4 +606,753 @@
   ;;;
   ;;; Since: M1
   (defn solid-check [s : Solid] : (Result Solid SolidError)
-    (match (solid-status s) (None) (ok s) (Some e) (do (solid-free s) (err e)))))
+    (match (solid-status s) (None) (ok s) (Some e) (do (solid-free s) (err e))))
+  ;; -------------------------------------------------------------------------
+  ;; Splitting -- consume, return a SolidPair or a Solid
+  ;; -------------------------------------------------------------------------
+  ;;; __split-vec -- a SolidVec of the two halves of a ManifoldManifoldPair,
+  ;;; which is consumed.  The vector keeps its own reference to each.
+  (defn __split-vec [a : Solid b : Solid] : SolidVec
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *pa = (ManifoldManifold *)(intptr_t)a;
+  ManifoldManifold *pb = (ManifoldManifold *)(intptr_t)b;
+  ManifoldManifoldPair r = manifold_split(manifold_alloc_manifold(), manifold_alloc_manifold(),
+                                          pa, pb);
+  manifold_delete_manifold(pa);
+  manifold_delete_manifold(pb);
+  ManifoldManifoldVec *v = manifold_manifold_empty_vec(manifold_alloc_manifold_vec());
+  manifold_manifold_vec_push_back(v, r.first);
+  manifold_manifold_vec_push_back(v, r.second);
+  manifold_delete_manifold(r.first);
+  manifold_delete_manifold(r.second);
+  return (intptr_t)v;
+  ```)
+  (defn __split-by-plane-vec [s : Solid
+                              nx : float
+                              ny : float
+                              nz : float
+                              offset : float] : SolidVec
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifoldPair r = manifold_split_by_plane(manifold_alloc_manifold(),
+                                                   manifold_alloc_manifold(), p, nx, ny, nz,
+                                                   offset);
+  manifold_delete_manifold(p);
+  ManifoldManifoldVec *v = manifold_manifold_empty_vec(manifold_alloc_manifold_vec());
+  manifold_manifold_vec_push_back(v, r.first);
+  manifold_manifold_vec_push_back(v, r.second);
+  manifold_delete_manifold(r.first);
+  manifold_delete_manifold(r.second);
+  return (intptr_t)v;
+  ```)
+  ;;; __vec->pair -- the two solids of a two-solid SolidVec, as a SolidPair.
+  (defn __vec->pair [v : SolidVec] : SolidPair
+    (let [x (solid-vec-get v 0)
+          y (solid-vec-get v 1)]
+      (solid-vec-free v)
+      (SolidPair x y)))
+  ;;; split -- cut a solid in two with another.
+  ;;;
+  ;;; Parameters:
+  ;;;   a -- the solid to cut; consumed
+  ;;;   b -- the cutter; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   (SolidPair inside outside): the part of `a` inside `b` and the part
+  ;;;   outside it -- `(intersection a b)` and `(difference a b)`, computed at
+  ;;;   once.
+  ;;;
+  ;;; Example:
+  ;;;   (match (split (cube 2.5 2.5 2.5 true) (sphere 1.5 48))
+  ;;;     (SolidPair core shell) (do (solid-free core) shell))
+  ;;;
+  ;;; Since: M4
+  (defn split [a : Solid b : Solid] : SolidPair (__vec->pair (__split-vec a b)))
+  ;;; split-by-plane -- cut a solid in two along a plane.
+  ;;;
+  ;;; Parameters:
+  ;;;   s          -- the solid; consumed
+  ;;;   nx, ny, nz -- the plane's normal
+  ;;;   offset     -- the plane's distance from the origin along the normal
+  ;;;
+  ;;; Returns:
+  ;;;   (SolidPair above below): the part on the side the normal points to,
+  ;;;   then the rest.
+  ;;;
+  ;;; Example:
+  ;;;   (match (split-by-plane (cube 2.5 2.5 2.5 true) 0.0 0.0 1.0 0.25)
+  ;;;     (SolidPair top bottom) (do (solid-free bottom) top))
+  ;;;
+  ;;; Since: M4
+  (defn split-by-plane [s : Solid
+                        nx : float
+                        ny : float
+                        nz : float
+                        offset : float] : SolidPair
+    (__vec->pair (__split-by-plane-vec s nx ny nz offset)))
+  ;;; trim-by-plane -- keep only the part of a solid above a plane.
+  ;;;
+  ;;; Parameters:
+  ;;;   s          -- the solid; consumed
+  ;;;   nx, ny, nz -- the plane's normal; the part it points to is kept
+  ;;;   offset     -- the plane's distance from the origin along the normal
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid: the first half of `split-by-plane`, without computing
+  ;;;   the second.
+  ;;;
+  ;;; Example:
+  ;;;   (trim-by-plane (sphere 1.5 48) 0.0 0.0 1.0 0.0)   ; the upper hemisphere
+  ;;;
+  ;;; Since: M4
+  (defn trim-by-plane [s : Solid
+                       nx : float
+                       ny : float
+                       nz : float
+                       offset : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_trim_by_plane(manifold_alloc_manifold(), p, nx, ny, nz, offset);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;; -------------------------------------------------------------------------
+  ;; Minkowski sums and hulls of points
+  ;; -------------------------------------------------------------------------
+  ;;; minkowski-sum -- `a` grown by the shape of `b`: every point of `a` plus every point of `b`.
+  ;;;
+  ;;; Parameters:
+  ;;;   a, b -- the operands; both are consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.  Fast when both are convex; slow for concave ones.
+  ;;;
+  ;;; Example:
+  ;;;   ;; round every edge of a box by 0.25
+  ;;;   (minkowski-sum (cube 1.5 1.5 1.5 true) (sphere 0.25 32))
+  ;;;
+  ;;; Since: M4
+  (defn minkowski-sum [a : Solid b : Solid] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *pa = (ManifoldManifold *)(intptr_t)a;
+  ManifoldManifold *pb = (ManifoldManifold *)(intptr_t)b;
+  ManifoldManifold *r = manifold_minkowski_sum(manifold_alloc_manifold(), pa, pb);
+  manifold_delete_manifold(pa);
+  manifold_delete_manifold(pb);
+  return (intptr_t)r;
+  ```)
+  ;;; minkowski-difference -- `a` shrunk by the shape of `b`: the points where all of `b`, moved there, fits inside `a`.
+  ;;;
+  ;;; Parameters:
+  ;;;   a, b -- the operands; both are consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Example:
+  ;;;   (minkowski-difference (cube 1.5 1.5 1.5 true) (cube 0.5 0.5 0.5 true))   ; a 1.0 cube
+  ;;;
+  ;;; Since: M4
+  (defn minkowski-difference [a : Solid b : Solid] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *pa = (ManifoldManifold *)(intptr_t)a;
+  ManifoldManifold *pb = (ManifoldManifold *)(intptr_t)b;
+  ManifoldManifold *r = manifold_minkowski_difference(manifold_alloc_manifold(), pa, pb);
+  manifold_delete_manifold(pa);
+  manifold_delete_manifold(pb);
+  return (intptr_t)r;
+  ```)
+  ;;; hull-points -- the convex hull of a set of points.
+  ;;;
+  ;;; Parameters:
+  ;;;   pts -- x y z triples (borrowed).  A length that is not a multiple of 3
+  ;;;          panics.
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh, convex Solid; empty for fewer than four points not in a plane.
+  ;;;
+  ;;; Example:
+  ;;;   (hull-points (f64vec-of 0.0 0.0 0.0  1.5 0.0 0.0  0.0 1.5 0.0  0.0 0.0 1.5))
+  ;;;
+  ;;; Since: M4
+  (defn hull-points [^borrow pts : F64Vec] : Solid
+    ```c
+    #include <stdlib.h>
+  #include <manifold/manifoldc.h>
+  struct { int64_t len; double *data; void *raw; } *p = (void *)(intptr_t)pts;
+  if (p->len % 3 != 0) {
+    tur_panic("hull-points: the coordinates are not whole x y z triples");
+    return 0;
+  }
+  size_t n = (size_t)(p->len / 3);
+  ManifoldVec3 *v = malloc((n ? n : 1) * sizeof *v);
+  for (size_t i = 0; i < n; i++) {
+    v[i].x = p->data[3 * i];
+    v[i].y = p->data[3 * i + 1];
+    v[i].z = p->data[3 * i + 2];
+  }
+  ManifoldManifold *r = manifold_hull_pts(manifold_alloc_manifold(), v, n);
+  free(v);
+  return (intptr_t)r;
+  ```)
+  ;; -------------------------------------------------------------------------
+  ;; Affine transforms and composition
+  ;; -------------------------------------------------------------------------
+  ;;; affine-identity -- the Affine3 that changes nothing.
+  ;;;
+  ;;; Returns:
+  ;;;   An Affine3: unit axes, no translation.
+  ;;;
+  ;;; Example:
+  ;;;   (transform s (affine-identity))
+  ;;;
+  ;;; Since: M4
+  (defn affine-identity [] : Affine3
+    (Affine3 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0))
+  (defn __transform [s : Solid
+                     xx : float
+                     xy : float
+                     xz : float
+                     yx : float
+                     yy : float
+                     yz : float
+                     zx : float
+                     zy : float
+                     zz : float
+                     tx : float
+                     ty : float
+                     tz : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_transform(manifold_alloc_manifold(), p, xx, xy, xz, yx, yy, yz,
+                                           zx, zy, zz, tx, ty, tz);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; transform -- apply an affine map to a solid.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid; consumed
+  ;;;   m -- the map, an Affine3
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.  A map that mirrors (negative determinant) turns the
+  ;;;   solid inside out for you, so it stays valid.
+  ;;;
+  ;;; Example:
+  ;;;   (transform s (Affine3 1.0 0.0 0.0  0.5 1.0 0.0  0.0 0.0 1.0  0.0 0.0 0.0))
+  ;;;
+  ;;; Since: M4
+  (defn transform [s : Solid m : Affine3] : Solid
+    (__transform s
+      (.xx m)
+      (.xy m)
+      (.xz m)
+      (.yx m)
+      (.yy m)
+      (.yz m)
+      (.zx m)
+      (.zy m)
+      (.zz m)
+      (.tx m)
+      (.ty m)
+      (.tz m)))
+  ;;; compose -- put solids together without a boolean.
+  ;;;
+  ;;; Much cheaper than `union-all` when the parts are known to be apart.
+  ;;;
+  ;;; Parameters:
+  ;;;   v -- the solids; consumed.  They must not overlap, or the result is
+  ;;;        not a valid solid; that is the price of skipping the boolean.
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid holding them all, as `decompose` would take apart.
+  ;;;
+  ;;; Since: M4
+  (defn compose [v : SolidVec] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifoldVec *pv = (ManifoldManifoldVec *)(intptr_t)v;
+  ManifoldManifold *r = manifold_compose(manifold_alloc_manifold(), pv);
+  manifold_delete_manifold_vec(pv);
+  return (intptr_t)r;
+  ```)
+  ;;; as-original -- make a solid an original: give it a fresh mesh ID.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid whose `original-id` is set, so its triangles can be
+  ;;;   traced through later booleans (mesh run indices).
+  ;;;
+  ;;; Since: M4
+  (defn as-original [s : Solid] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_as_original(manifold_alloc_manifold(), p);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; original-id -- the mesh ID of a solid that is an original.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   (Some id) for a primitive or an `as-original` solid; None for the
+  ;;;   result of an operation.
+  ;;;
+  ;;; Example:
+  ;;;   (with-solid [c (cube 1.5 1.5 1.5 true)] (original-id c))   ; => (Some id)
+  ;;;
+  ;;; Since: M4
+  (defn __original-id [^borrow s : Solid] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_original_id((ManifoldManifold *)(intptr_t)s);
+  ```)
+  (defn original-id [^borrow s : Solid] : (Option int)
+    (let [id (__original-id s)] (if (< id 0) (None) (Some id))))
+  ;; -------------------------------------------------------------------------
+  ;; Refinement, smoothing and properties -- consume, return a fresh solid
+  ;; -------------------------------------------------------------------------
+  ;;; refine -- split every edge into n pieces.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid; consumed
+  ;;;   n -- pieces per edge; each triangle becomes n * n
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.  Flat faces stay flat unless `smooth-out` or
+  ;;;   `smooth-by-normals` gave the solid tangents first.
+  ;;;
+  ;;; Example:
+  ;;;   (num-tri (refine (cube 1.5 1.5 1.5 true) 2))   ; => 48
+  ;;;
+  ;;; Since: M4
+  (defn refine [s : Solid n : int] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_refine(manifold_alloc_manifold(), p, (int)n);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; refine-to-length -- split edges until none is longer than length.
+  ;;;
+  ;;; Parameters:
+  ;;;   s      -- the solid; consumed
+  ;;;   length -- the longest edge allowed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Since: M4
+  (defn refine-to-length [s : Solid length : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_refine_to_length(manifold_alloc_manifold(), p, length);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; refine-to-tolerance -- refine a smoothed solid until its flat triangles are within tolerance of the smooth surface.
+  ;;;
+  ;;; Parameters:
+  ;;;   s         -- the solid; consumed
+  ;;;   tolerance -- the largest gap allowed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.  Without tangents (`smooth-out`) there is no curved
+  ;;;   surface to approach, and nothing changes.
+  ;;;
+  ;;; Since: M4
+  (defn refine-to-tolerance [s : Solid tolerance : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_refine_to_tolerance(manifold_alloc_manifold(), p, tolerance);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; simplify -- merge triangles that differ from flat by less than tolerance.
+  ;;;
+  ;;; Parameters:
+  ;;;   s         -- the solid; consumed
+  ;;;   tolerance -- how far the surface may move
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid with fewer triangles.
+  ;;;
+  ;;; Example:
+  ;;;   (simplify (sphere 1.5 128) 0.05)
+  ;;;
+  ;;; Since: M4
+  (defn simplify [s : Solid tolerance : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_simplify(manifold_alloc_manifold(), p, tolerance);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; set-tolerance -- change the tolerance manifold works to on this solid.
+  ;;;
+  ;;; Parameters:
+  ;;;   s         -- the solid; consumed
+  ;;;   tolerance -- the new tolerance; a larger one also simplifies
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Since: M4
+  (defn set-tolerance [s : Solid tolerance : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_set_tolerance(manifold_alloc_manifold(), p, tolerance);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; smooth-out -- give a solid tangents, so that `refine` curves it.
+  ;;;
+  ;;; The shape does not change until `refine`, `refine-to-length` or
+  ;;; `refine-to-tolerance` interpolates the smooth surface.  Two coplanar
+  ;;; triangles are treated as a quad.
+  ;;;
+  ;;; Parameters:
+  ;;;   s               -- the solid; consumed
+  ;;;   min-sharp-angle -- edges whose faces meet at more than this many
+  ;;;                      DEGREES stay sharp; the rest are smoothed (52.5 is
+  ;;;                      manifold's default)
+  ;;;   min-smoothness  -- the fillet put on the sharp edges, 0.0 (none) to
+  ;;;                      1.0 (as smooth as the rest)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Example:
+  ;;;   ;; an 8-segment sphere, refined towards a round one
+  ;;;   (refine (smooth-out (sphere 1.5 8) 60.0 0.0) 8)
+  ;;;
+  ;;; Since: M4
+  (defn smooth-out [s : Solid min-sharp-angle : float min-smoothness : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_smooth_out(manifold_alloc_manifold(), p, min_sharp_angle,
+                                            min_smoothness);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; smooth-by-normals -- give a solid tangents from the vertex normals
+  ;;; `calculate-normals` stored, so that `refine` curves it.
+  ;;;
+  ;;; Where the normals on two sides of an edge disagree the edge stays sharp.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid, with normals; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Example:
+  ;;;   (refine (smooth-by-normals (calculate-normals (sphere 1.5 8) 180.0)) 8)
+  ;;;
+  ;;; Since: M4
+  (defn smooth-by-normals [s : Solid] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_smooth_by_normals(manifold_alloc_manifold(), p, 0);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; calculate-normals -- store a vertex normal in each vertex's properties.
+  ;;;
+  ;;; The normals go in manifold's standard slot, properties 0 to 2 (right
+  ;;; after the position), and the solid remembers they are there: from then
+  ;;; on `solid->mesh` hands them out with each vertex, turned to match every
+  ;;; transform applied since.  It is what a renderer wants.
+  ;;;
+  ;;; Parameters:
+  ;;;   s               -- the solid; consumed
+  ;;;   min-sharp-angle -- edges whose faces meet at more than this many
+  ;;;                      DEGREES get a separate normal on each side; 180.0
+  ;;;                      shares every normal
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid with at least 3 properties a vertex.
+  ;;;
+  ;;; Example:
+  ;;;   (with-solid [c (calculate-normals (cube 1.5 1.5 1.5 true) 60.0)]
+  ;;;     (with-mesh [m (solid->mesh c)] (mesh-num-prop m)))   ; => 6
+  ;;;
+  ;;; Since: M4
+  (defn calculate-normals [s : Solid min-sharp-angle : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_calculate_normals(manifold_alloc_manifold(), p, 0,
+                                                   min_sharp_angle);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; calculate-curvature -- store the Gaussian and mean curvature in each
+  ;;; vertex's properties.
+  ;;;
+  ;;; Curvature is one over the radius of curvature, positive where convex.
+  ;;; Property indices count from the first property after the position;
+  ;;; `calculate-normals` takes 0 to 2, so 3 and 4 follow them.
+  ;;;
+  ;;; Parameters:
+  ;;;   s            -- the solid; consumed
+  ;;;   gaussian-idx -- the property index for the Gaussian curvature; -1 to
+  ;;;                   skip
+  ;;;   mean-idx     -- the property index for the mean curvature; -1 to skip
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid with properties up to the larger index.
+  ;;;
+  ;;; Example:
+  ;;;   (num-prop (calculate-curvature (sphere 1.5 32) 0 1))   ; => 2
+  ;;;
+  ;;; Since: M4
+  (defn calculate-curvature [s : Solid gaussian-idx : int mean-idx : int] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_calculate_curvature(manifold_alloc_manifold(), p,
+                                                     (int)gaussian_idx, (int)mean_idx);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;; -------------------------------------------------------------------------
+  ;; More queries -- borrow the solid
+  ;; -------------------------------------------------------------------------
+  (defn __bbox [^borrow s : Solid which : int] : float
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldBox *b = manifold_bounding_box(manifold_alloc_box(), (ManifoldManifold *)(intptr_t)s);
+  ManifoldVec3 lo = manifold_box_min(b), hi = manifold_box_max(b);
+  manifold_delete_box(b);
+  switch (which) {
+    case 0: return lo.x;
+    case 1: return lo.y;
+    case 2: return lo.z;
+    case 3: return hi.x;
+    case 4: return hi.y;
+    default: return hi.z;
+  }
+  ```)
+  ;;; bounding-box -- the smallest axis-aligned box around a solid.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A Box3.  An empty solid's box is not finite.
+  ;;;
+  ;;; Example:
+  ;;;   (.max-z (bounding-box s))
+  ;;;
+  ;;; Since: M4
+  (defn bounding-box [^borrow s : Solid] : Box3
+    (Box3 (__bbox s 0)
+      (__bbox s 1)
+      (__bbox s 2)
+      (__bbox s 3)
+      (__bbox s 4)
+      (__bbox s 5)))
+  ;;; epsilon -- the precision manifold computed this solid to.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A small positive distance; it grows with the solid's size.
+  ;;;
+  ;;; Since: M4
+  (defn epsilon [^borrow s : Solid] : float
+    ```c
+    #include <manifold/manifoldc.h>
+  return manifold_epsilon((ManifoldManifold *)(intptr_t)s);
+  ```)
+  ;;; tolerance -- the tolerance `set-tolerance` gave, or the default.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A distance.
+  ;;;
+  ;;; Since: M4
+  (defn tolerance [^borrow s : Solid] : float
+    ```c
+    #include <manifold/manifoldc.h>
+  return manifold_get_tolerance((ManifoldManifold *)(intptr_t)s);
+  ```)
+  ;;; num-prop -- the number of properties per vertex, not counting the
+  ;;; position.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   0 for a plain solid, 3 after `calculate-normals`.
+  ;;;
+  ;;; Since: M4
+  (defn num-prop [^borrow s : Solid] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_num_prop((ManifoldManifold *)(intptr_t)s);
+  ```)
+  ;;; num-prop-vert -- the number of distinct property vertices.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   At least `num-vert`: a vertex on a sharp edge has one per side.
+  ;;;
+  ;;; Since: M4
+  (defn num-prop-vert [^borrow s : Solid] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_num_prop_vert((ManifoldManifold *)(intptr_t)s);
+  ```)
+  ;;; min-gap -- the shortest distance between two solids, up to a limit.
+  ;;;
+  ;;; Parameters:
+  ;;;   a, b          -- the solids (borrowed)
+  ;;;   search-length -- the largest distance worth finding
+  ;;;
+  ;;; Returns:
+  ;;;   The gap, or search-length when they are further apart than that.  0.0
+  ;;;   when they touch or overlap.
+  ;;;
+  ;;; Example:
+  ;;;   (min-gap a b 5.0)
+  ;;;
+  ;;; Since: M4
+  (defn min-gap [^borrow a : Solid ^borrow b : Solid search-length : float] : float
+    ```c
+    #include <manifold/manifoldc.h>
+  return manifold_min_gap((ManifoldManifold *)(intptr_t)a, (ManifoldManifold *)(intptr_t)b,
+                          search_length);
+  ```)
+  ;; -------------------------------------------------------------------------
+  ;; Ray casts
+  ;; -------------------------------------------------------------------------
+  ;;; ray-cast -- every point where a line segment crosses a solid's surface.
+  ;;;
+  ;;; Parameters:
+  ;;;   s        -- the solid (borrowed)
+  ;;;   x0 y0 z0 -- the segment's start
+  ;;;   x1 y1 z1 -- its end
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh RayHits, nearest the start first; empty on a miss.
+  ;;;
+  ;;; Example:
+  ;;;   (let [h (ray-cast c -5.0 0.0 0.0 5.0 0.0 0.0)
+  ;;;         n (ray-hits-len h)]
+  ;;;     (ray-hits-free h)
+  ;;;     n)   ; => 2 for a solid the segment passes through
+  ;;;
+  ;;; Since: M4
+  (defn ray-cast [^borrow s : Solid
+                  x0 : float
+                  y0 : float
+                  z0 : float
+                  x1 : float
+                  y1 : float
+                  z1 : float] : RayHits
+    ```c
+    #include <manifold/manifoldc.h>
+  return (intptr_t)manifold_ray_cast(manifold_alloc_ray_hit_vec(),
+                                     (ManifoldManifold *)(intptr_t)s, x0, y0, z0, x1, y1, z1);
+  ```)
+  ;;; ray-hits-len -- the number of hits.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the hits (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   The count.
+  ;;;
+  ;;; Since: M4
+  (defn ray-hits-len [^borrow s : RayHits] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_ray_hit_vec_length((ManifoldRayHitVec *)(intptr_t)s);
+  ```)
+  (defn __hit-face [^borrow h : RayHits i : int] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_ray_hit_vec_get((ManifoldRayHitVec *)(intptr_t)h, (size_t)i).face_id;
+  ```)
+  (defn __hit-field [^borrow h : RayHits i : int which : int] : float
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldRayHit r = manifold_ray_hit_vec_get((ManifoldRayHitVec *)(intptr_t)h, (size_t)i);
+  switch (which) {
+    case 0: return r.distance;
+    case 1: return r.position.x;
+    case 2: return r.position.y;
+    case 3: return r.position.z;
+    case 4: return r.normal.x;
+    case 5: return r.normal.y;
+    default: return r.normal.z;
+  }
+  ```)
+  ;;; ray-hit -- one hit of a ray cast.
+  ;;;
+  ;;; Parameters:
+  ;;;   h -- the hits (borrowed)
+  ;;;   i -- zero-based index, nearest first; outside 0 .. len - 1 panics
+  ;;;
+  ;;; Returns:
+  ;;;   A RayHit value.
+  ;;;
+  ;;; Example:
+  ;;;   (.distance (ray-hit h 0))
+  ;;;
+  ;;; Since: M4
+  (defn ray-hit [^borrow h : RayHits i : int] : RayHit
+    (if (or (< i 0) (>= i (ray-hits-len h)))
+      (do (__ray-hit-out-of-range) (RayHit 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+      (RayHit (__hit-face h i)
+        (__hit-field h i 0)
+        (__hit-field h i 1)
+        (__hit-field h i 2)
+        (__hit-field h i 3)
+        (__hit-field h i 4)
+        (__hit-field h i 5)
+        (__hit-field h i 6))))
+  (defn __ray-hit-out-of-range [] : void
+    ```c
+    tur_panic("ray-hit: index out of range");
+  ```)
+  ;;; ray-hits-free -- release the hits of a ray cast.
+  ;;;
+  ;;; Parameters:
+  ;;;   h -- the hits; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   void
+  ;;;
+  ;;; Since: M4
+  (defn ray-hits-free [h : RayHits] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  manifold_delete_ray_hit_vec((ManifoldRayHitVec *)(intptr_t)h);
+  ```))
