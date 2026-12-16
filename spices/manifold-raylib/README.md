@@ -54,7 +54,7 @@ must produce a value; bind with `let` and free by hand as above.
 | `view` | a window showing the solid until it is closed |
 | `render-png` | the solid from a three-quarter view into a PNG file; opens a hidden window for the GL context unless one is open, and returns false without a display |
 | `solid->model` | the solid as a raylib `Model`, for your own loop; needs an open window |
-| `unload-solid-model` | releases such a `Model` (the raylib spice's `unload-model` does too) |
+| `unload-solid-model` | releases such a `Model`, its shader included -- use it rather than the raylib spice's `unload-model`, which leaves the shader behind |
 
 ## How it is drawn
 
@@ -67,7 +67,7 @@ must produce a value; bind with `let` and free by hand as above.
 - **Lighting.** raylib's default shader does no lighting, which would draw a
   silhouette. The `Model` carries a small shader of its own that shades by
   manifold's vertex normals (sharp where faces meet at more than 50 degrees),
-  and releasing the model releases it.
+  and `unload-solid-model` releases it with the model.
 - **Mesh.** One vertex per triangle corner and no index buffer, so there is no
   65535-vertex limit.
 

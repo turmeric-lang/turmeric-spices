@@ -151,7 +151,11 @@ Model *turmr_solid_to_model(ManifoldManifold *s) {
 }
 
 void turmr_unload_model(Model *m) {
-    UnloadModel(*m); /* unloads a material's non-default shader too */
+    /* raylib's UnloadModel frees the materials' maps but not their shaders,
+     * which it leaves to the caller in case models share one; this one is
+     * the model's own. */
+    UnloadShader(m->materials[0].shader);
+    UnloadModel(*m);
     free(m);
 }
 

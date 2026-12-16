@@ -22,8 +22,10 @@ int turmr_build_mesh(ManifoldManifold *s, Mesh *out);
 void turmr_free_cpu_mesh(Mesh *m);
 
 /* Upload a solid as a Model with turmr's lit shader.  Needs an open window.
- * The Model is malloc'd, as the raylib spice's load-model makes one, so its
- * unload-model releases it -- the shader with it. */
+ * The Model is malloc'd, as the raylib spice's load-model makes one.  Release
+ * it with turmr_unload_model: raylib's UnloadModel (and so the raylib spice's
+ * unload-model) leaves a material's shader to the caller, and this one would
+ * leak. */
 Model *turmr_solid_to_model(ManifoldManifold *s);
 
 /* Unload a Model made by turmr_solid_to_model, shader and all, and free it. */
