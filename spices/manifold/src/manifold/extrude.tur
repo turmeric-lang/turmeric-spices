@@ -1,0 +1,132 @@
+;; manifold/extrude.tur -- between 2D and 3D.
+;;
+;; `extrude` and `revolve` lift a CrossSection into a Solid and consume it,
+;; as every operation does.  `slice` and `project` go the other way; they are
+;; queries of the solid, so they borrow it and return a fresh CrossSection.
+(defmodule manifold/extrude
+  (import manifold/types :refer [Solid CrossSection])
+  (export extrude extrude-linear revolve slice project)
+  ;;; extrude -- sweep a region up the z axis, optionally twisting and
+  ;;; scaling it on the way.
+  ;;;
+  ;;; Parameters:
+  ;;;   s         -- the region, in the xy plane; consumed
+  ;;;   height    -- how far up z it is swept, from z = 0
+  ;;;   slices    -- extra layers along the height; 0 is a straight prism
+  ;;;                unless twist-deg asks for more
+  ;;;   twist-deg -- how far the top is turned, in DEGREES, counter-clockwise
+  ;;;   scale-x, scale-y -- the top's size relative to the bottom; 0.0 for
+  ;;;                both makes a cone to a point
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Example:
+  ;;;   ;; a square that turns a quarter turn on the way up
+  ;;;   (extrude (cs/square 1.5 1.5 true) 4.5 32 90.0 1.0 1.0)
+  ;;;
+  ;;; Since: M3
+  (defn extrude [s : CrossSection
+                 height : float
+                 slices : int
+                 twist-deg : float
+                 scale-x : float
+                 scale-y : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *c = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldPolygons *ps = manifold_cross_section_to_polygons(manifold_alloc_polygons(), c);
+  manifold_delete_cross_section(c);
+  ManifoldManifold *r = manifold_extrude(manifold_alloc_manifold(), ps, height, (int)slices,
+                                         twist_deg, scale_x, scale_y);
+  manifold_delete_polygons(ps);
+  return (intptr_t)r;
+  ```)
+  ;;; extrude-linear -- sweep a region straight up the z axis: a prism.
+  ;;;
+  ;;; Parameters:
+  ;;;   s      -- the region; consumed
+  ;;;   height -- how far up z, from z = 0
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid whose volume is the region's area times height.
+  ;;;
+  ;;; Example:
+  ;;;   (extrude-linear (cs/difference (cs/square 4.5 2.5 true) (cs/circle 0.75 48)) 0.5)
+  ;;;
+  ;;; Since: M3
+  (defn extrude-linear [s : CrossSection height : float] : Solid
+    (extrude s height 0 0.0 1.0 1.0))
+  ;;; revolve -- sweep a region around the y axis, which becomes the z axis.
+  ;;;
+  ;;; Only the part of the region at x >= 0 is used: it is the profile, x the
+  ;;; distance from the axis and y the height.
+  ;;;
+  ;;; Parameters:
+  ;;;   s        -- the profile; consumed
+  ;;;   segments -- sides of a full turn; 0 lets manifold choose
+  ;;;   degrees  -- how far round to sweep; 360.0 for a closed ring
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Example:
+  ;;;   ;; a torus: a circle of radius 0.5, 1.5 from the axis
+  ;;;   (revolve (cs/translate (cs/circle 0.5 32) 1.5 0.0) 64 360.0)
+  ;;;
+  ;;; Since: M3
+  (defn revolve [s : CrossSection segments : int degrees : float] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *c = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldPolygons *ps = manifold_cross_section_to_polygons(manifold_alloc_polygons(), c);
+  manifold_delete_cross_section(c);
+  ManifoldManifold *r = manifold_revolve(manifold_alloc_manifold(), ps, (int)segments, degrees);
+  manifold_delete_polygons(ps);
+  return (intptr_t)r;
+  ```)
+  ;;; slice -- the cross-section of a solid at a height.
+  ;;;
+  ;;; Parameters:
+  ;;;   s      -- the solid (borrowed)
+  ;;;   height -- the z of the cutting plane
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection: what the plane z = height cuts out of the solid.
+  ;;;
+  ;;; Example:
+  ;;;   (with-solid [b (sphere 1.5 64)] (cs/area (slice b 0.0)))   ; about pi * 1.5^2
+  ;;;
+  ;;; Since: M3
+  (defn slice [^borrow s : Solid height : float] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldPolygons *ps = manifold_slice(manifold_alloc_polygons(),
+                                        (ManifoldManifold *)(intptr_t)s, height);
+  ManifoldCrossSection *r = manifold_cross_section_of_polygons(
+      manifold_alloc_cross_section(), ps, MANIFOLD_FILL_RULE_POSITIVE);
+  manifold_delete_polygons(ps);
+  return (intptr_t)r;
+  ```)
+  ;;; project -- the shadow of a solid on the xy plane.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection: everything the solid covers, seen from above.
+  ;;;
+  ;;; Example:
+  ;;;   (with-solid [c (cube 1.5 2.5 0.5 true)] (cs/area (project c)))   ; => 3.75
+  ;;;
+  ;;; Since: M3
+  (defn project [^borrow s : Solid] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldPolygons *ps = manifold_project(manifold_alloc_polygons(),
+                                          (ManifoldManifold *)(intptr_t)s);
+  ManifoldCrossSection *r = manifold_cross_section_of_polygons(
+      manifold_alloc_cross_section(), ps, MANIFOLD_FILL_RULE_POSITIVE);
+  manifold_delete_polygons(ps);
+  return (intptr_t)r;
+  ```))

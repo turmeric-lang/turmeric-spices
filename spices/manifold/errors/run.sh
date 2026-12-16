@@ -123,6 +123,12 @@ expect_reject manifold-mesh-leak.tur TUR-E0100 \
 expect_reject manifold-mesh-used-after-consumed.tur TUR-E0101 \
   'linear value '\''m'\'' used after being consumed' \
   'a Mesh is gone once mesh->solid has taken it'
+expect_reject manifold-section-leak.tur TUR-E0100 \
+  'linear value '\''r'\'' dropped without being consumed' \
+  'a CrossSection that is made and only measured is a leak'
+expect_reject manifold-section-used-after-extrude.tur TUR-E0101 \
+  'linear value '\''r'\'' used after being consumed' \
+  'a CrossSection is gone once extrude has taken it'
 
 echo "1..$n"
 if [ "$fail" -ne 0 ]; then

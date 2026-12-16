@@ -4,10 +4,11 @@ Solid modeling for Turmeric: constructive solid geometry on meshes that are
 guaranteed to stay manifold (watertight, no self-intersections), wrapping
 [Manifold](https://github.com/elalish/manifold) through its C API.
 
-> **Status: 0.3.0, pre-1.0.** Primitives, booleans, transforms, hulls,
-> queries, batch operations, typed errors, meshes, and STL and OBJ files.
-> Cross-sections, level sets and a raylib viewer are not here yet. Built and
-> tested on Linux x86-64 and macOS arm64.
+> **Status: 0.4.0, pre-1.0.** Primitives, booleans, transforms, hulls,
+> queries, batch operations, typed errors, meshes, STL and OBJ files, and 2D
+> cross-sections with extrude, revolve, slice and project. Level sets and a
+> raylib viewer are not here yet. Built and tested on Linux x86-64 and macOS
+> arm64.
 
 ## Install
 
@@ -229,6 +230,57 @@ On the `Err` path `solid-check` has already freed the empty solid, so each
 path leaves exactly one thing to consume. Both functions force Manifold's lazy
 evaluation (see "Threading"), so they are where a long chain of booleans
 spends its time. `SolidError` and `error-name` live in `manifold/error`.
+
+## 2D: cross-sections
+
+Most parts are easiest to draw in 2D and then extrude or revolve.
+`manifold/cross-section` has the 2D counterpart of a `Solid`, a linear
+`CrossSection`, owned the same way: operations consume, queries borrow,
+`section-free` or `with-section` releases. Its booleans and transforms share
+their names with the 3D ones, so import it under an alias, and refer
+`with-section` by name, since a macro is not reached through an alias:
+
+```turmeric
+(import manifold/cross-section :as cs :refer [with-section])
+(import manifold/extrude :refer [extrude-linear revolve])
+
+(let [plate (extrude-linear (cs/difference (cs/square 4.5 2.5 true)
+                                           (cs/circle 0.75 48))
+                            0.5)
+      ring  (revolve (cs/translate (cs/circle 0.25 32) 1.5 0.0) 64 360.0)]
+  (union plate ring))
+```
+
+```sweet-exp
+import manifold/cross-section :as cs :refer [with-section]
+import manifold/extrude :refer [extrude-linear revolve]
+
+let [plate extrude-linear(cs/difference(cs/square(4.5 2.5 true)
+                                        cs/circle(0.75 48))
+                          0.5)
+     ring  revolve(cs/translate(cs/circle(0.25 32) 1.5 0.0) 64 360.0)]
+  union(plate ring)
+```
+
+| Kind | Functions |
+|---|---|
+| Constructors | `square` `circle` `polygon` `polygons` `empty-section` |
+| Operations (consume) | `union` `difference` `intersection` `hull` `translate` `rotate` `scale` `mirror` `simplify` `offset` |
+| Queries (borrow) | `area` `num-vert` `num-contour` `empty?` `bounds` `contour-points` `contour-counts` |
+| Lists | `section-vec-new` `section-vec-push!` `section-vec-get` `section-vec-len` `section-vec-free` `union-all` `hull-all` `decompose` |
+| To and from 3D (`manifold/extrude`) | `extrude` `extrude-linear` `revolve` consume a section; `slice` `project` borrow a solid |
+
+Points go in and out as an `F64Vec` of x y pairs. `polygon` takes one
+contour; `polygons` takes several plus an `I64Vec` of their point counts, for
+outlines with holes. Which side of a contour is inside is a `FillRule`:
+under `(FillPositive)`, the one manifold uses itself, counter-clockwise
+contours fill and clockwise ones cut holes. `offset` grows or shrinks a
+region, turning corners by a `JoinType` -- `(JoinRound)`, `(JoinMiter)`,
+`(JoinSquare)` or `(JoinBevel)`.
+
+A twisted `extrude` builds each layer's sides from flat triangles, so its
+volume overshoots the untwisted prism's by roughly 1 / `slices`: give a
+large twist more slices.
 
 ## Meshes and files
 
