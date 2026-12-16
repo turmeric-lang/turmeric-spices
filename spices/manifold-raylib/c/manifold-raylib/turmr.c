@@ -17,9 +17,17 @@ static const unsigned char PALETTE[][3] = {
 /* raylib's default shader does no lighting, which draws a solid as a flat
  * silhouette.  This one shades by the vertex normal under a key light and a
  * dim fill light.  raylib binds the attribute and uniform names below by
- * itself.  GLSL 330 is what raylib's desktop OpenGL 3.3 backend runs. */
+ * itself.  GLSL 330 is what raylib's desktop OpenGL 3.3 backend runs; on the
+ * web (WebGL2, raylib's OpenGL ES 3 backend) the same body is GLSL ES 3.00,
+ * which also needs a precision for the fragment shader's floats. */
+#ifdef __EMSCRIPTEN__
+#define GLSL_HEAD "#version 300 es\nprecision mediump float;\n"
+#else
+#define GLSL_HEAD "#version 330\n"
+#endif
+
 static const char *VS =
-    "#version 330\n"
+    GLSL_HEAD
     "in vec3 vertexPosition;\n"
     "in vec3 vertexNormal;\n"
     "in vec4 vertexColor;\n"
@@ -34,7 +42,7 @@ static const char *VS =
     "}\n";
 
 static const char *FS =
-    "#version 330\n"
+    GLSL_HEAD
     "in vec3 fragNormal;\n"
     "in vec4 fragColor;\n"
     "uniform vec4 colDiffuse;\n"
@@ -149,7 +157,7 @@ void turmr_unload_model(Model *m) {
 
 /* A camera looking at the solid's bounding box from azimuth and elevation
  * (degrees), far enough back that the box fills about 80% of the view. */
-static Camera3D frame_camera(ManifoldManifold *s, float az_deg, float el_deg) {
+Camera3D turmr_frame_camera(ManifoldManifold *s, float az_deg, float el_deg) {
     ManifoldBox *b = manifold_bounding_box(manifold_alloc_box(), s);
     ManifoldVec3 lo = manifold_box_min(b), hi = manifold_box_max(b);
     int finite = manifold_box_is_finite(b);
@@ -182,7 +190,7 @@ void turmr_view(ManifoldManifold *s, const char *title, int width, int height) {
     InitWindow(width, height, title);
     SetTargetFPS(60);
     Model *model = turmr_solid_to_model(s);
-    Camera3D cam = frame_camera(s, 45.0f, 30.0f);
+    Camera3D cam = turmr_frame_camera(s, 45.0f, 30.0f);
     float spacing = 1.0f;
     {
         float ex = cam.position.x - cam.target.x, ey = cam.position.y - cam.target.y,
@@ -220,7 +228,7 @@ int turmr_render_png(ManifoldManifold *s, const char *path, int width, int heigh
         opened = true;
     }
     Model *model = turmr_solid_to_model(s);
-    Camera3D cam = frame_camera(s, 45.0f, 30.0f);
+    Camera3D cam = turmr_frame_camera(s, 45.0f, 30.0f);
     RenderTexture2D rt = LoadRenderTexture(width, height);
     BeginTextureMode(rt);
     ClearBackground((Color){32, 34, 40, 255});

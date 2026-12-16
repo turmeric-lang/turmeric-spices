@@ -29,6 +29,11 @@ Model *turmr_solid_to_model(ManifoldManifold *s);
 /* Unload a Model made by turmr_solid_to_model, shader and all, and free it. */
 void turmr_unload_model(Model *m);
 
+/* A camera looking at the solid's bounding box from azimuth and elevation in
+ * degrees (raylib's axes), far enough back that the box fills about 80% of
+ * the view. */
+Camera3D turmr_frame_camera(ManifoldManifold *s, float az_deg, float el_deg);
+
 /* Open a window showing the solid, orbiting it, until it is closed. */
 void turmr_view(ManifoldManifold *s, const char *title, int width, int height);
 
