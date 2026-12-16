@@ -26,6 +26,7 @@
 ;; operand handles can go at once.
 (defmodule manifold/solid
   (import manifold/types :refer [Solid])
+  (import manifold/error :refer [SolidError __code->solid-error])
   (export cube
     cylinder
     sphere
@@ -51,7 +52,7 @@
     empty?
     solid-status
     solid-ok?
-    status-name)
+    solid-check)
   ;; -------------------------------------------------------------------------
   ;; Constructors
   ;; -------------------------------------------------------------------------
@@ -64,7 +65,7 @@
   ;;;
   ;;; Returns:
   ;;;   A fresh Solid.  A negative length, or all three zero, gives an empty
-  ;;;   one whose `solid-status` is :invalid-construction.
+  ;;;   one whose `solid-status` is (Some (InvalidConstruction)).
   ;;;
   ;;; Example:
   ;;;   (let [c (cube 2.5 1.5 0.5 true)] ... (solid-free c))
@@ -496,7 +497,7 @@
   ;;;
   ;;; Returns:
   ;;;   true for `empty-solid`, for an intersection of solids that do not
-  ;;;   overlap, and for any solid whose `solid-status` is not 0.
+  ;;;   overlap, and for any solid whose `solid-status` is not None.
   ;;;
   ;;; Since: M0
   (defn empty? [^borrow s : Solid] : bool
@@ -504,67 +505,71 @@
     #include <manifold/manifoldc.h>
   return manifold_is_empty((ManifoldManifold *)(intptr_t)s) != 0;
   ```)
-  ;;; solid-status -- manifold's error code for this solid.
+  ;;; __status-code -- manifold's raw `ManifoldError` code for a solid.
+  ;;; Asking forces the solid's pending CSG tree to be evaluated.
+  (defn __status-code [^borrow s : Solid] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  /* __code->solid-error (manifold/error) maps codes by number. */
+  _Static_assert(MANIFOLD_NO_ERROR == 0 && MANIFOLD_NOT_MANIFOLD == 2 &&
+                 MANIFOLD_INVALID_CONSTRUCTION == 11 && MANIFOLD_CANCELLED == 14,
+                 "ManifoldError numbering changed; update manifold/error");
+  return (int64_t)manifold_status((ManifoldManifold *)(intptr_t)s);
+  ```)
+  ;;; solid-status -- the error a solid carries, if any.
   ;;;
   ;;; Manifold does not fail an operation: it returns an empty solid that
   ;;; carries the reason, and every operation on that solid carries it on.
+  ;;; Asking forces the solid to be evaluated, so this is where the cost of a
+  ;;; long chain of booleans shows up.
   ;;;
   ;;; Parameters:
   ;;;   s -- the solid (borrowed)
   ;;;
   ;;; Returns:
-  ;;;   0 when the solid is valid, otherwise a `ManifoldError` code; pass it
-  ;;;   to `status-name` for the name.
+  ;;;   None when the solid is valid, otherwise (Some e).  An empty solid is
+  ;;;   valid.
   ;;;
-  ;;; Since: M0
-  (defn solid-status [^borrow s : Solid] : int
-    ```c
-    #include <manifold/manifoldc.h>
-  return (int64_t)manifold_status((ManifoldManifold *)(intptr_t)s);
-  ```)
+  ;;; Example:
+  ;;;   (with-solid [c (cube -1.5 1.5 1.5 true)]
+  ;;;     (match (solid-status c)
+  ;;;       (Some e) (error-name e)
+  ;;;       (None) "ok"))   ; => ":invalid-construction"
+  ;;;
+  ;;; Since: M1
+  (defn solid-status [^borrow s : Solid] : (Option SolidError)
+    (__code->solid-error (__status-code s)))
   ;;; solid-ok? -- whether the solid carries no error.
   ;;;
   ;;; Parameters:
   ;;;   s -- the solid (borrowed)
   ;;;
   ;;; Returns:
-  ;;;   true when `solid-status` is 0.  An empty solid is ok.
-  ;;;
-  ;;; Since: M0
-  (defn solid-ok? [^borrow s : Solid] : bool (= 0 (solid-status s)))
-  ;;; status-name -- the name of a `solid-status` code.
-  ;;;
-  ;;; Parameters:
-  ;;;   code -- a value returned by `solid-status`
-  ;;;
-  ;;; Returns:
-  ;;;   A keyword-style name such as ":no-error" or ":not-manifold";
-  ;;;   ":unknown" for a code this version of the spice does not know.
+  ;;;   true when `solid-status` is None.  An empty solid is ok.
   ;;;
   ;;; Example:
-  ;;;   (with-solid [c (cube 1.5 1.5 1.5 true)] (status-name (solid-status c)))
-  ;;;   ; => ":no-error"
+  ;;;   (with-solid [c (cube 1.5 1.5 1.5 true)] (solid-ok? c))   ; => true
   ;;;
   ;;; Since: M0
-  (defn status-name [code : int] : cstr
-    ```c
-    #include <manifold/manifoldc.h>
-  switch ((ManifoldError)code) {
-    case MANIFOLD_NO_ERROR:                        return (char *)":no-error";
-    case MANIFOLD_NON_FINITE_VERTEX:               return (char *)":non-finite-vertex";
-    case MANIFOLD_NOT_MANIFOLD:                    return (char *)":not-manifold";
-    case MANIFOLD_VERTEX_INDEX_OUT_OF_BOUNDS:      return (char *)":vertex-index-out-of-bounds";
-    case MANIFOLD_PROPERTIES_WRONG_LENGTH:         return (char *)":properties-wrong-length";
-    case MANIFOLD_MISSING_POSITION_PROPERTIES:     return (char *)":missing-position-properties";
-    case MANIFOLD_MERGE_VECTORS_DIFFERENT_LENGTHS: return (char *)":merge-vectors-different-lengths";
-    case MANIFOLD_MERGE_INDEX_OUT_OF_BOUNDS:       return (char *)":merge-index-out-of-bounds";
-    case MANIFOLD_TRANSFORM_WRONG_LENGTH:          return (char *)":transform-wrong-length";
-    case MANIFOLD_RUN_INDEX_WRONG_LENGTH:          return (char *)":run-index-wrong-length";
-    case MANIFOLD_FACE_ID_WRONG_LENGTH:            return (char *)":face-id-wrong-length";
-    case MANIFOLD_INVALID_CONSTRUCTION:            return (char *)":invalid-construction";
-    case MANIFOLD_RESULT_TOO_LARGE:                return (char *)":result-too-large";
-    case MANIFOLD_INVALID_TANGENTS:                return (char *)":invalid-tangents";
-    case MANIFOLD_CANCELLED:                       return (char *)":cancelled";
-  }
-  return (char *)":unknown";
-  ```))
+  (defn solid-ok? [^borrow s : Solid] : bool (= 0 (__status-code s)))
+  ;;; solid-check -- a solid back if it is valid, or the reason it is not.
+  ;;;
+  ;;; Forces the solid's evaluation, like `solid-status`, and turns the
+  ;;; error manifold records inside a solid into a Result.  On the error
+  ;;; path the (empty) solid is freed, so either way there is exactly one
+  ;;; thing left to consume.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   (Ok s) when it is valid, (Err e) when it is not.
+  ;;;
+  ;;; Example:
+  ;;;   (match (solid-check (difference (cube 2.5 2.5 2.5 true) (sphere 1.5 48)))
+  ;;;     (Ok d)  (let [v (volume d)] (solid-free d) v)
+  ;;;     (Err e) 0.0)
+  ;;;
+  ;;; Since: M1
+  (defn solid-check [s : Solid] : (Result Solid SolidError)
+    (match (solid-status s) (None) (ok s) (Some e) (do (solid-free s) (err e)))))

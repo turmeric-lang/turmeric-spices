@@ -10,10 +10,10 @@
 # and stop testing its subject, so every assertion pins the code AND a witness
 # substring naming the binding at fault.
 #
-# What is NOT here: the two shapes the checker accepts and that leak at run
-# time (README "What the checker does not catch").  A fixture pinning "this
-# still compiles" would turn this spice's CI red the day turmeric closes one
-# of them.  tests/ run under LeakSanitizer in CI, which is what catches those.
+# The last four were accepted, and leaked, when the spice was written; turmeric
+# has rejected them since 2026-11-28 (docs/archive/
+# linear-values-without-a-binding-are-not-checked.md and
+# linear-value-in-a-generic-container-is-not-checked.md).
 #
 # scripts/run-shard.sh runs this for any spice with an executable
 # errors/run.sh.
@@ -104,6 +104,19 @@ expect_reject manifold-solid-result-discarded.tur TUR-E0100 \
 expect_reject manifold-solid-overwritten.tur TUR-E0100 \
   'linear value '\''acc'\'' is overwritten without being consumed' \
   'set! over a Solid that was not consumed is rejected'
+
+expect_reject manifold-solid-temp-lent-to-borrow.tur TUR-E0100 \
+  'linear value of type Solid is lent to a ^borrow parameter of '\''volume'\''' \
+  'a solid made only to be queried has no owner'
+expect_reject manifold-solid-in-struct-field.tur TUR-E0100 \
+  'field '\''body'\'' of '\''Part'\'' has linear type Solid' \
+  'a non-linear struct cannot hold a Solid'
+expect_reject manifold-solid-in-vec-literal.tur TUR-E0110 \
+  'Vec keeps its Solid argument where the checker cannot follow it' \
+  'a vector literal of solids is rejected'
+expect_reject manifold-solid-in-option-dropped.tur TUR-E0100 \
+  'linear value '\''maybe'\'' dropped without being consumed' \
+  'an Option holding a Solid must be taken apart, not dropped'
 
 echo "1..$n"
 if [ "$fail" -ne 0 ]; then

@@ -4,19 +4,19 @@ Solid modeling for Turmeric: constructive solid geometry on meshes that are
 guaranteed to stay manifold (watertight, no self-intersections), wrapping
 [Manifold](https://github.com/elalish/manifold) through its C API.
 
-> **Status: prototype (0.1.0).** This is the first slice -- primitives,
-> booleans, transforms, hulls, queries and batch operations -- built to settle
-> how solids are owned. Cross-sections, mesh import/export, level sets and a
-> raylib viewer are not here yet. Built and tested on Linux x86-64 and, in CI,
-> on macOS arm64.
+> **Status: 0.2.0, pre-1.0.** Primitives, booleans, transforms, hulls,
+> queries, batch operations and typed errors. Cross-sections, mesh
+> import/export, level sets and a raylib viewer are not here yet. Built and
+> tested on Linux x86-64 and macOS arm64.
 
 ## Install
 
+No version of this spice is tagged yet, because no released `tur` can build
+it (see below). Until one is, depend on a checkout by path:
+
 ```turmeric no-check
 :spices {
-  "manifold" {:url    "https://github.com/turmeric-lang/turmeric-spices"
-              :ref    "manifold-v0.1.0"
-              :subdir "spices/manifold"}
+  "manifold" {:path "../turmeric-spices/spices/manifold"}
 }
 ```
 
@@ -28,9 +28,10 @@ build takes about 3 minutes 45 seconds and leaves roughly 535 MB under
 `CMAKE_BUILD_PARALLEL_LEVEL=4 tur fetch` brings it to about 65 seconds on four
 cores.
 
-It needs a `tur` newer than v0.73.0. That release and earlier ones do not put
-the C++ runtime or oneTBB on the link line, so the first program fails to link
-on undefined symbols, `operator new` among them.
+It needs a `tur` newer than v0.73.0, which today means one built from
+turmeric `main`. v0.73.0 and earlier do not put the C++ runtime or oneTBB on
+the link line, so the first program fails to link on undefined symbols,
+`operator new` among them.
 
 ## Quick start
 
@@ -76,6 +77,7 @@ the compiler checks that every solid you bind is consumed exactly once.
 | Operations | `union` `difference` `intersection` `translate` `rotate` `scale` `mirror` `hull` `decompose` | **consumed**; returns a fresh one |
 | Queries | `volume` `surface-area` `genus` `num-vert` `num-edge` `num-tri` `empty?` `solid-status` `solid-ok?` | borrowed |
 | Copy | `solid-copy` | borrowed; returns a second handle |
+| Check | `solid-check` | consumed; handed back in `Ok`, or freed and the error returned |
 | Release | `solid-free` | consumed |
 
 Operations consume their operands so that an expression can nest: in
@@ -178,22 +180,54 @@ Each of these is a compile error, pinned by a fixture under `errors/`:
 | Freeing a solid inside a function that only borrowed it | `TUR-E0109` |
 | An operation written as a statement, its result bound to nothing | `TUR-E0100` |
 | `set!` over a solid that has not been consumed | `TUR-E0100` |
+| A temporary handed straight to a query, `(volume (cube ...))` | `TUR-E0100` |
+| A `Solid` field in a struct that is not `^linear` | `TUR-E0100` |
+| A vector literal of solids, `[(cube ...) (sphere ...)]` | `TUR-E0110` |
+| An `(Option Solid)` bound and dropped | `TUR-E0100` |
 
 ### What the checker does not catch
 
-A solid that never gets a name is followed only part of the way, so these two
-shapes compile and leak. They were measured with turmeric main as of
-2026-11-27, under LeakSanitizer, and turmeric keeps them open as
-`docs/reported/linear-values-without-a-binding-are-not-checked.md`.
+One shape still compiles and leaks: solids pushed into a stdlib vector whose
+type the compiler infers, `(let [v (vec-new)] (vec-push! v (cube ...)) ...)`.
+Written with its type, `(let [v : (Vec Solid) (vec-new)] ...)`, the same code
+is `TUR-E0110`. Use a `SolidVec`, which is what the batch operations take
+anyway. turmeric tracks this as
+`docs/reported/linear-value-pushed-into-inferred-vec-is-not-checked.md`.
 
-| Shape | Why it leaks | Write instead |
-|---|---|---|
-| `(volume (cube 1.5 1.5 1.5 true))` | a temporary handed to a borrowing function has no owner | bind it, or use `with-solid` |
-| a `Solid` stored in a struct field or a vector literal | the aggregate is not linear | a `SolidVec` |
+The spice's own tests run under LeakSanitizer in CI (`TUR_SANITIZE_PROGRAMS=1`).
+Doing the same in your project is the practical guard against what the checker
+misses.
 
-The spice's own tests run under LeakSanitizer in CI (`TUR_SANITIZE_PROGRAMS=1`),
-which does catch both at run time. Doing the same in your project is the
-practical guard.
+## Errors
+
+Manifold does not fail an operation. When it cannot build a solid -- a
+negative edge length, a mesh that is not manifold, a cancelled job -- it
+returns an empty solid that records why, and every later operation on it
+passes the reason along. `solid-status` reads the reason as an
+`(Option SolidError)`, and `solid-check` turns a solid into a `Result`:
+
+```turmeric
+(match (solid-check (difference (cube 2.5 2.5 2.5 true) (sphere 1.5 48)))
+  (Ok d)  (let [v (volume d)]
+            (solid-free d)
+            v)
+  (Err e) (do (println (error-name e))
+              0.0))
+```
+
+```sweet-exp
+(match solid-check(difference(cube(2.5 2.5 2.5 true) sphere(1.5 48)))
+  (Ok d)  (let [v volume(d)]
+            solid-free(d)
+            v)
+  (Err e) (do println(error-name(e))
+              0.0))
+```
+
+On the `Err` path `solid-check` has already freed the empty solid, so each
+path leaves exactly one thing to consume. Both functions force Manifold's lazy
+evaluation (see "Threading"), so they are where a long chain of booleans
+spends its time. `SolidError` and `error-name` live in `manifold/error`.
 
 ## Threading
 
