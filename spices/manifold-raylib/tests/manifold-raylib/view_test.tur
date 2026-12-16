@@ -1,0 +1,98 @@
+;; tests/manifold-raylib/view_test.tur -- the raylib mesh a solid becomes, and
+;; a rendered PNG.
+;;
+;; The mesh tests build the CPU side only and need no window.  The render
+;; test needs a GL context: it runs where a display is (CI's Linux legs run
+;; under xvfb) and prints a SKIP line elsewhere.
+(defmodule manifold-raylib/tests/view
+  (import test/suite :refer [describe it])
+  (import test/assert :refer [assert-eq assert-true])
+  (import test/runner :refer [run-all-status])
+  (import manifold/types :refer [Solid])
+  (import manifold/solid
+    :refer
+    [cube
+     cylinder
+     sphere
+     union
+     difference
+     translate
+     as-original
+     solid-free
+     with-solid])
+  (import manifold-raylib/view
+    :refer
+    [render-png __mesh-vertex-count __mesh-colour-count])
+  (defn has-display? [] : bool
+    ```c
+    #include <stdlib.h>
+  return getenv("DISPLAY") != NULL || getenv("WAYLAND_DISPLAY") != NULL;
+  ```)
+  ;; A fresh path in the temp directory; the caller frees it.
+  (defn tmp-path [name : cstr] : cstr
+    ```c
+    #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <unistd.h>
+  const char *dir = getenv("TMPDIR");
+  if (!dir || !*dir) dir = "/tmp";
+  size_t n = strlen(dir) + strlen((const char *)(intptr_t)name) + 64;
+  char *p = malloc(n);
+  snprintf(p, n, "%s/tur-manifold-raylib-%ld-%s", dir, (long)getpid(), (const char *)(intptr_t)name);
+  return p;
+  ```)
+  (defn free-path! [path : cstr] : void
+    ```c
+    #include <stdlib.h>
+  free((void *)(intptr_t)path);
+  ```)
+  ;; Whether a file starts with the PNG signature, and remove it.
+  (defn png-and-remove! [path : cstr] : bool
+    ```c
+    #include <stdio.h>
+  #include <string.h>
+  FILE *fp = fopen((const char *)(intptr_t)path, "rb");
+  if (!fp) return false;
+  unsigned char sig[8] = {0};
+  size_t got = fread(sig, 1, 8, fp);
+  fclose(fp);
+  remove((const char *)(intptr_t)path);
+  return got == 8 && memcmp(sig, "\x89PNG\r\n\x1a\n", 8) == 0;
+  ```)
+  (defn __all-tests [] : void
+    (describe "manifold-raylib mesh"
+      (it "every triangle corner is its own vertex: a cube is 36"
+        (with-solid [c (cube 1.5 1.5 1.5 true)]
+          (assert-eq 36 (__mesh-vertex-count c))))
+      (it "one part is one colour"
+        (with-solid [c (cube 1.5 1.5 1.5 true)]
+          (assert-eq 1 (__mesh-colour-count c))))
+      (it "a union of two parts is two colours"
+        (with-solid [u
+                     (union (cube 1.5 1.5 1.5 true)
+                       (translate (sphere 0.75 32) 0.75 0.0 0.0))]
+          (assert-eq 2 (__mesh-colour-count u))))
+      (it "a cutter colours the faces it leaves behind"
+        (with-solid [d
+                     (difference (cube 2.5 2.5 2.5 true)
+                       (cylinder 4.5 0.75 0.75 48 true))]
+          (assert-eq 2 (__mesh-colour-count d))))
+      (it "as-original makes a combined part one colour again"
+        (with-solid [u
+                     (as-original (union (cube 1.5 1.5 1.5 true)
+                                    (translate (sphere 0.75 32) 0.75 0.0 0.0)))]
+          (assert-eq 1 (__mesh-colour-count u)))))
+    (describe "manifold-raylib render"
+      (it "render-png writes a PNG"
+        (if (has-display?)
+          (let [path (tmp-path "plate.png")
+                ok   (with-solid [d
+                                  (difference (cube 4.5 2.5 0.5 true)
+                                    (cylinder 1.5 0.75 0.75 48 true))]
+                       (render-png d path 320 240))
+                png  (png-and-remove! path)]
+            (free-path! path)
+            (and (assert-true ok) (assert-true png)))
+          (do (println "# SKIP: no display available") true)))))
+  (defn main [] : int (__all-tests) (run-all-status)))

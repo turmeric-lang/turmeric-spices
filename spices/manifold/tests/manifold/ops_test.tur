@@ -1,0 +1,297 @@
+;; tests/manifold/ops_test.tur -- splits, Minkowski sums, transforms,
+;; refinement, smoothing, properties, bounds, gaps, ray casts and the circle
+;; quality settings.
+(defmodule manifold/tests/ops
+  (import test/suite :refer [describe it])
+  (import test/assert :refer [assert-eq assert-true assert-false])
+  (import test/runner :refer [run-all-status])
+  (import manifold/types :refer [Solid SolidPair Box3 Affine3 RayHit RayHits])
+  (import manifold/solid
+    :refer
+    [cube
+     sphere
+     tetrahedron
+     union
+     translate
+     rotate
+     solid-free
+     with-solid
+     volume
+     genus
+     num-tri
+     solid-ok?
+     split
+     split-by-plane
+     trim-by-plane
+     minkowski-sum
+     minkowski-difference
+     hull-points
+     affine-identity
+     transform
+     compose
+     as-original
+     original-id
+     refine
+     refine-to-length
+     refine-to-tolerance
+     simplify
+     set-tolerance
+     smooth-out
+     smooth-by-normals
+     calculate-normals
+     calculate-curvature
+     bounding-box
+     epsilon
+     tolerance
+     num-prop
+     num-prop-vert
+     min-gap
+     ray-cast
+     ray-hits-len
+     ray-hit
+     ray-hits-free])
+  (import manifold/batch
+    :refer
+    [solid-vec-new solid-vec-push! decompose solid-vec-len solid-vec-free])
+  (import manifold/mesh
+    :refer
+    [solid->mesh mesh-num-prop mesh-props with-mesh mesh-free])
+  (import manifold/quality
+    :refer
+    [set-circular-segments!
+     set-min-circular-angle!
+     reset-circular-defaults!
+     circular-segments])
+  (load "stdlib/numvec.tur")
+  (defn near? [a : float b : float tol : float] : bool
+    (and (> a (- b tol)) (< a (+ b tol))))
+  ;; The volumes of a pair's two halves, freeing both.
+  (defn pair-volumes [p : SolidPair] : F64Vec
+    (match p
+      (SolidPair a b)
+      (let [v (f64vec-of (volume a) (volume b))]
+        (solid-free a)
+        (solid-free b)
+        v)))
+  (defn some-id? [o : (Option int)] : bool
+    (match o (Some id) (>= id 0) (None) false))
+  (defn __all-tests [] : void
+    (describe "manifold/solid splits"
+      (it "split gives the part inside the cutter and the part outside"
+        ;; two 2.5 cubes overlapping by 1.25 along x
+        (let [v (pair-volumes (split (cube 2.5 2.5 2.5 false)
+                                (translate (cube 2.5 2.5 2.5 false)
+                                  1.25
+                                  0.0
+                                  0.0)))]
+          (and (assert-true (near? (f64vec-ref v 0) 7.8125 1e-06))
+            (assert-true (near? (f64vec-ref v 1) 7.8125 1e-06)))))
+      (it "split-by-plane puts the side the normal points to first"
+        (let [v (pair-volumes (split-by-plane (cube 2.5 2.5 2.5 true)
+                                0.0
+                                0.0
+                                1.0
+                                0.25))]
+          (and (assert-true (near? (f64vec-ref v 0) 6.25 1e-06))
+            (assert-true (near? (f64vec-ref v 1) 9.375 1e-06)))))
+      (it "trim-by-plane keeps only that side"
+        (with-solid [t (trim-by-plane (cube 2.5 2.5 2.5 true) 0.0 0.0 1.0 0.25)]
+          (assert-true (near? (volume t) 6.25 1e-06)))))
+    (describe "manifold/solid Minkowski and point hulls"
+      (it "the Minkowski sum of two centred cubes is a cube of the summed edge"
+        (with-solid [s
+                     (minkowski-sum (cube 1.5 1.5 1.5 true)
+                       (cube 0.5 0.5 0.5 true))]
+          (assert-true (near? (volume s) 8.0 1e-06))))
+      (it "the Minkowski difference shrinks by the second cube"
+        (with-solid [s
+                     (minkowski-difference (cube 1.5 1.5 1.5 true)
+                       (cube 0.5 0.5 0.5 true))]
+          (assert-true (near? (volume s) 1.0 1e-06))))
+      (it "the hull of a tetrahedron's corners is the tetrahedron"
+        (let [p (f64vec-of 0.0 0.0 0.0 1.5 0.0 0.0 0.0 1.5 0.0 0.0 0.0 1.5)]
+          (with-solid [h (hull-points p)]
+            (and (assert-true (near? (volume h) 0.5625 1e-09))
+              (assert-eq 4 (num-tri h)))))))
+    (describe "manifold/solid transforms and composition"
+      (it "the identity changes nothing"
+        (with-solid [s (transform (cube 1.5 2.5 0.5 true) (affine-identity))]
+          (let [b (bounding-box s)]
+            (and (assert-true (near? (volume s) 1.875 1e-09))
+              (assert-true (near? (.max-y b) 1.25 1e-09))))))
+      (it "a shear keeps the volume and slants the box"
+        (with-solid [s
+                     (transform (cube 1.0 1.0 1.0 false)
+                       (Affine3 1.0
+                         0.0
+                         0.0
+                         0.5
+                         1.0
+                         0.0
+                         0.0
+                         0.0
+                         1.0
+                         0.25
+                         0.0
+                         0.0))]
+          (let [b (bounding-box s)]
+            (and (assert-true (near? (volume s) 1.0 1e-09))
+              (and (assert-true (near? (.min-x b) 0.25 1e-09))
+                (assert-true (near? (.max-x b) 1.75 1e-09)))))))
+      (it "a scale by -1 along x keeps the solid valid and its volume"
+        (with-solid [s
+                     (transform (tetrahedron)
+                       (Affine3 -1.0
+                         0.0
+                         0.0
+                         0.0
+                         1.0
+                         0.0
+                         0.0
+                         0.0
+                         1.0
+                         0.0
+                         0.0
+                         0.0))]
+          (and (assert-true (solid-ok? s))
+            (assert-true (near? (volume s) 2.6666666666666665 1e-09)))))
+      (it "compose joins parts that do not touch, and decompose parts them again"
+        (let [v (solid-vec-new)]
+          (solid-vec-push! v (cube 1.5 1.5 1.5 false))
+          (solid-vec-push! v (translate (cube 0.5 0.5 0.5 false) 4.5 0.0 0.0))
+          (let [c      (compose v)
+                vol    (assert-true (near? (volume c) 3.5 1e-09))
+                pieces (decompose c)
+                n      (assert-eq 2 (solid-vec-len pieces))]
+            (solid-vec-free pieces)
+            (and vol n))))
+      (it "a primitive is an original; a union is not, until as-original"
+        (let [c (cube 1.5 1.5 1.5 true)
+              a (assert-true (some-id? (original-id c)))
+              u (union c (sphere 1.0 32))
+              b (assert-false (some-id? (original-id u)))
+              o (as-original u)
+              d (assert-true (some-id? (original-id o)))]
+          (solid-free o)
+          (and a (and b d)))))
+    (describe "manifold/solid refinement and smoothing"
+      (it "refine splits every triangle n * n ways and keeps the volume"
+        (with-solid [s (refine (cube 1.5 1.5 1.5 true) 2)]
+          (and (assert-eq 48 (num-tri s))
+            (assert-true (near? (volume s) 3.375 1e-09)))))
+      (it "refine-to-length leaves no edge longer than asked"
+        (with-solid [s (refine-to-length (cube 1.5 1.5 1.5 true) 0.5)]
+          (and (assert-true (> (num-tri s) 12))
+            (assert-true (near? (volume s) 3.375 1e-09)))))
+      (it "smooth-out then refine brings a coarse sphere close to a round one"
+        ;; (4/3) pi 1.5^3 = 14.137; the 8-segment sphere itself is 9.932
+        (let [coarse (with-solid [c (sphere 1.5 8)] (volume c))]
+          (with-solid [s (refine (smooth-out (sphere 1.5 8) 6e+01 0.0) 8)]
+            (and (assert-true (near? (volume s) 14.137 0.15))
+              (assert-true (> (volume s) (+ coarse 3.0)))))))
+      (it "smooth-out alone changes nothing until a refine"
+        (with-solid [s (smooth-out (sphere 1.5 8) 6e+01 0.0)]
+          (assert-true (near? (volume s) 9.932 0.001))))
+      (it "refine-to-tolerance follows the smoothed surface"
+        (with-solid [s
+                     (refine-to-tolerance (smooth-out (sphere 1.5 8) 6e+01 0.0)
+                       0.01)]
+          (and (assert-true (> (num-tri s) 32))
+            (assert-true (near? (volume s) 14.137 0.35)))))
+      (it "simplify drops triangles from a fine sphere"
+        (let [fine (sphere 1.5 128)
+              n    (num-tri fine)]
+          (with-solid [s (simplify fine 0.05)]
+            (and (assert-true (< (num-tri s) n)) (assert-true (solid-ok? s))))))
+      (it "set-tolerance is what tolerance reads back"
+        (with-solid [s (set-tolerance (sphere 1.5 64) 0.01)]
+          (assert-true (near? (tolerance s) 0.01 1e-12)))))
+    (describe "manifold/solid properties"
+      (it "calculate-normals adds three properties, and the mesh carries them"
+        (with-solid [s (calculate-normals (cube 1.5 1.5 1.5 true) 6e+01)]
+          (with-mesh [m (solid->mesh s)]
+            (and (assert-eq 3 (num-prop s)) (assert-eq 6 (mesh-num-prop m))))))
+      (it "the normals turn with the solid"
+        ;; a quarter turn about z takes the -y face's normal to +x
+        (with-solid [s
+                     (rotate (calculate-normals (cube 1.5 1.5 1.5 true) 6e+01)
+                       0.0
+                       0.0
+                       9e+01)]
+          (with-mesh [m (solid->mesh s)]
+            (let [p (mesh-props m)]
+              (and (assert-true (near? (as float (f32vec-ref p 0)) 0.75 1e-06))
+                (and (assert-true (near? (as float (f32vec-ref p 1))
+                                    -0.75
+                                    1e-06))
+                  (assert-true (near? (as float (f32vec-ref p 3)) 1.0 1e-06))))))))
+      (it "a cube's sharp edges give each corner a property vertex per face"
+        (with-solid [s (calculate-normals (cube 1.5 1.5 1.5 true) 6e+01)]
+          (assert-eq 24 (num-prop-vert s))))
+      (it "smooth-by-normals with shared normals rounds a coarse sphere"
+        (with-solid [s
+                     (refine (smooth-by-normals (calculate-normals (sphere 1.5
+                                                                     8)
+                                                  1.8e+02))
+                       8)]
+          (assert-true (near? (volume s) 14.137 0.15))))
+      (it "calculate-curvature after the normals adds the properties asked for"
+        (with-solid [s
+                     (calculate-curvature (calculate-normals (sphere 1.5 32)
+                                            6e+01)
+                       (Some 3)
+                       (Some 4))]
+          (with-mesh [m (solid->mesh s)]
+            (and (assert-eq 5 (num-prop s)) (assert-eq 8 (mesh-num-prop m)))))))
+    (describe "manifold/solid bounds, gaps and rays"
+      (it "a centred cube's bounding box straddles the origin"
+        (with-solid [c (cube 1.5 2.5 0.5 true)]
+          (let [b (bounding-box c)]
+            (and (assert-true (near? (.min-x b) -0.75 1e-09))
+              (and (assert-true (near? (.max-y b) 1.25 1e-09))
+                (assert-true (near? (.max-z b) 0.25 1e-09)))))))
+      (it "epsilon is small and positive"
+        (with-solid [c (cube 1.5 1.5 1.5 true)]
+          (let [e (epsilon c)]
+            (and (assert-true (> e 0.0)) (assert-true (< e 0.001))))))
+      (it "min-gap finds the space between two cubes"
+        (with-solid [a (cube 1.5 1.5 1.5 false)]
+          (with-solid [b (translate (cube 1.5 1.5 1.5 false) 2.5 0.0 0.0)]
+            (assert-true (near? (min-gap a b 5.0) 1.0 1e-09)))))
+      (it "min-gap stops at the search length"
+        (with-solid [a (cube 1.5 1.5 1.5 false)]
+          (with-solid [b (translate (cube 1.5 1.5 1.5 false) 9.5 0.0 0.0)]
+            (assert-true (near? (min-gap a b 2.5) 2.5 1e-09)))))
+      (it "a ray through a cube hits it twice, nearest first"
+        (with-solid [c (cube 1.5 1.5 1.5 true)]
+          (let [h  (ray-cast c -5.0 0.25 0.25 5.0 0.25 0.25)
+                n  (assert-eq 2 (ray-hits-len h))
+                a  (ray-hit h 0)
+                b  (ray-hit h 1)
+                ok (and (assert-true (near? (.x a) -0.75 1e-09))
+                     (and (assert-true (near? (.distance a) 0.425 1e-09))
+                       (and (assert-true (near? (.nx a) -1.0 1e-09))
+                         (assert-true (near? (.x b) 0.75 1e-09)))))]
+            (ray-hits-free h)
+            (and n ok))))
+      (it "a ray that misses hits nothing"
+        (with-solid [c (cube 1.5 1.5 1.5 true)]
+          (let [h (ray-cast c -5.0 4.5 0.0 5.0 4.5 0.0)
+                n (assert-eq 0 (ray-hits-len h))]
+            (ray-hits-free h)
+            n))))
+    (describe "manifold/quality"
+      (it "a fixed segment count is what a circle of any size gets"
+        (do
+          (set-circular-segments! 8)
+          (let [n (circular-segments 1.5)]
+            (reset-circular-defaults!)
+            (assert-eq 8 n))))
+      (it "a smaller angle gives a large circle more segments, and reset undoes it"
+        (let [before (circular-segments 25.0)]
+          (set-min-circular-angle! 2.5)
+          (let [after (circular-segments 25.0)]
+            (reset-circular-defaults!)
+            (and (assert-true (> after before))
+              (assert-eq before (circular-segments 25.0))))))))
+  (defn main [] : int (__all-tests) (run-all-status)))

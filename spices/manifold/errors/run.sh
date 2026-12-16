@@ -10,10 +10,10 @@
 # and stop testing its subject, so every assertion pins the code AND a witness
 # substring naming the binding at fault.
 #
-# What is NOT here: the two shapes the checker accepts and that leak at run
-# time (README "What the checker does not catch").  A fixture pinning "this
-# still compiles" would turn this spice's CI red the day turmeric closes one
-# of them.  tests/ run under LeakSanitizer in CI, which is what catches those.
+# The last four were accepted, and leaked, when the spice was written; turmeric
+# has rejected them since 2026-11-28 (docs/archive/
+# linear-values-without-a-binding-are-not-checked.md and
+# linear-value-in-a-generic-container-is-not-checked.md).
 #
 # scripts/run-shard.sh runs this for any spice with an executable
 # errors/run.sh.
@@ -104,6 +104,43 @@ expect_reject manifold-solid-result-discarded.tur TUR-E0100 \
 expect_reject manifold-solid-overwritten.tur TUR-E0100 \
   'linear value '\''acc'\'' is overwritten without being consumed' \
   'set! over a Solid that was not consumed is rejected'
+
+expect_reject manifold-solid-temp-lent-to-borrow.tur TUR-E0100 \
+  'linear value of type Solid is lent to a ^borrow parameter of '\''volume'\''' \
+  'a solid made only to be queried has no owner'
+expect_reject manifold-solid-in-struct-field.tur TUR-E0100 \
+  'field '\''body'\'' of '\''Part'\'' has linear type Solid' \
+  'a non-linear struct cannot hold a Solid'
+expect_reject manifold-solid-in-vec-literal.tur TUR-E0110 \
+  'Vec keeps its Solid argument where the checker cannot follow it' \
+  'a vector literal of solids is rejected'
+expect_reject manifold-solid-in-option-dropped.tur TUR-E0100 \
+  'linear value '\''maybe'\'' dropped without being consumed' \
+  'an Option holding a Solid must be taken apart, not dropped'
+expect_reject manifold-mesh-leak.tur TUR-E0100 \
+  'linear value '\''m'\'' dropped without being consumed' \
+  'a Mesh that is made and only queried is a leak'
+expect_reject manifold-mesh-used-after-consumed.tur TUR-E0101 \
+  'linear value '\''m'\'' used after being consumed' \
+  'a Mesh is gone once mesh->solid has taken it'
+expect_reject manifold-section-leak.tur TUR-E0100 \
+  'linear value '\''r'\'' dropped without being consumed' \
+  'a CrossSection that is made and only measured is a leak'
+expect_reject manifold-section-used-after-extrude.tur TUR-E0101 \
+  'linear value '\''r'\'' used after being consumed' \
+  'a CrossSection is gone once extrude has taken it'
+expect_reject manifold-solid-pair-one-field.tur TUR-E0100 \
+  "drops its field 'second' of linear type Solid" \
+  'reading one half of a SolidPair drops the other'
+expect_reject manifold-ray-hits-leak.tur TUR-E0100 \
+  'linear value '"'"'h'"'"' dropped without being consumed' \
+  'the hits of a ray cast must be freed'
+expect_reject manifold-sdf-effectful-callback.tur TUR-E0009 \
+  "argument's row {IO} is not a subset of parameter's declared row {}" \
+  'a level-set function may not perform effects'
+expect_reject manifold-context-leak.tur TUR-E0100 \
+  'linear value '"'"'c'"'"' dropped without being consumed' \
+  'an ExecContext must be freed'
 
 echo "1..$n"
 if [ "$fail" -ne 0 ]; then

@@ -1,0 +1,366 @@
+;; manifold/mesh.tur -- triangle meshes in and out of a Solid.
+;;
+;; A Mesh is manifold's MeshGL: `num-prop` 32-bit floats per vertex, the
+;; first three of which are its position, and three vertex indices per
+;; triangle, counter-clockwise seen from outside.  It is the form a solid
+;; takes on its way to a renderer or a file, and the form an outside mesh
+;; takes on its way in.
+;;
+;; The array boundary is stdlib's numvec: `mesh-props` and `mesh-tris` copy
+;; out into an F32Vec and an I32Vec, and `mesh-of-arrays` copies in from
+;; them.  A program that reads the arrays loads numvec itself:
+;;
+;;   (load "stdlib/numvec.tur")
+;;
+;; Copies, not views: a view into the MeshGL's storage would have to end with
+;; the mesh, and copying the arrays costs little next to computing them.
+(defmodule manifold/mesh
+  (import manifold/types :refer [Solid Mesh])
+  (import manifold/error
+    :refer
+    [SolidError
+     MeshIoError
+     MeshInvalid
+     MissingPositionProperties
+     PropertiesWrongLength
+     VertexIndexOutOfBounds
+     __code->mesh-io-error])
+  (import manifold/solid :refer [solid-check])
+  (load "stdlib/numvec.tur")
+  (export solid->mesh
+    mesh->solid
+    mesh-of-arrays
+    mesh-merge
+    mesh-copy
+    mesh-free
+    with-mesh
+    mesh-num-vert
+    mesh-num-tri
+    mesh-num-prop
+    mesh-props
+    mesh-tris)
+  ;;; solid->mesh -- the triangle mesh of a solid.
+  ;;;
+  ;;; Forces the solid's evaluation.  The mesh has 3 floats a vertex, its
+  ;;; position, plus any properties the solid carries.  After
+  ;;; `calculate-normals` that is 6: position then normal, the normal turned
+  ;;; to match every transform applied since.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Mesh.
+  ;;;
+  ;;; Example:
+  ;;;   (with-solid [c (cube 1.5 1.5 1.5 true)]
+  ;;;     (with-mesh [m (solid->mesh c)] (mesh-num-tri m)))   ; => 12
+  ;;;
+  ;;; Since: M2
+  (defn solid->mesh [^borrow s : Solid] : Mesh
+    ```c
+    #include <manifold/manifoldc.h>
+  return (intptr_t)manifold_get_meshgl(manifold_alloc_meshgl(),
+                                       (ManifoldManifold *)(intptr_t)s);
+  ```)
+  ;;; __mesh->solid-unchecked -- the solid of a mesh, consuming the mesh.
+  (defn __mesh->solid-unchecked [m : Mesh] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldMeshGL *g = (ManifoldMeshGL *)(intptr_t)m;
+  ManifoldManifold *r = manifold_of_meshgl(manifold_alloc_manifold(), g);
+  manifold_delete_meshgl(g);
+  return (intptr_t)r;
+  ```)
+  ;;; mesh->solid -- a solid from a mesh, if the mesh is a manifold.
+  ;;;
+  ;;; The mesh must be closed and oriented: every edge shared by exactly two
+  ;;; triangles, which list their vertices counter-clockwise seen from
+  ;;; outside.  Vertices that are meant to be one must be one index; run
+  ;;; `mesh-merge` first on a mesh from a format that repeats them (STL).
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   (Ok solid), or (Err e) -- NotManifold for an open or inconsistent
+  ;;;   mesh, VertexIndexOutOfBounds for a triangle naming a missing vertex.
+  ;;;
+  ;;; Example:
+  ;;;   (match (mesh->solid (solid->mesh c))
+  ;;;     (Ok s)  (let [v (volume s)] (solid-free s) v)
+  ;;;     (Err e) 0.0)
+  ;;;
+  ;;; Since: M2
+  (defn mesh->solid [m : Mesh] : (Result Solid SolidError)
+    (solid-check (__mesh->solid-unchecked m)))
+  ;;; __arrays-problem -- 0 when mesh-of-arrays may build from the arrays,
+  ;;; else 1 (n-prop < 3), 2 (props not a whole number of vertices), 3 (tris
+  ;;; not a whole number of triangles) or 4 (an index outside the vertices).
+  (defn __arrays-problem [^borrow props : F32Vec
+                          n-prop : int
+                          ^borrow tris : I32Vec] : int
+    ```c
+    struct { int64_t len; float *data; void *raw; } *p = (void *)(intptr_t)props;
+  struct { int64_t len; int32_t *data; void *raw; } *t = (void *)(intptr_t)tris;
+  if (n_prop < 3) return 1;
+  if (p->len % n_prop != 0) return 2;
+  if (t->len % 3 != 0) return 3;
+  int64_t n_vert = p->len / n_prop;
+  for (int64_t i = 0; i < t->len; i++)
+    if (t->data[i] < 0 || (int64_t)t->data[i] >= n_vert) return 4;
+  return 0;
+  ```)
+  ;;; __meshgl-of-arrays -- a MeshGL copied from arrays __arrays-problem
+  ;;; accepted.
+  (defn __meshgl-of-arrays [^borrow props : F32Vec
+                            n-prop : int
+                            ^borrow tris : I32Vec] : Mesh
+    ```c
+    #include <stdlib.h>
+  #include <manifold/manifoldc.h>
+  struct { int64_t len; float *data; void *raw; } *p = (void *)(intptr_t)props;
+  struct { int64_t len; int32_t *data; void *raw; } *t = (void *)(intptr_t)tris;
+  /* triVerts are uint32_t; the indices were checked to be in [0, n_vert). */
+  uint32_t *tv = malloc((size_t)(t->len ? t->len : 1) * sizeof *tv);
+  for (int64_t i = 0; i < t->len; i++) tv[i] = (uint32_t)t->data[i];
+  ManifoldMeshGL *g = manifold_meshgl(manifold_alloc_meshgl(), p->data,
+                                      (size_t)(p->len / n_prop), (size_t)n_prop,
+                                      tv, (size_t)(t->len / 3));
+  free(tv);
+  return (intptr_t)g;
+  ```)
+  ;;; mesh-of-arrays -- a mesh from vertex properties and triangle indices.
+  ;;;
+  ;;; Parameters:
+  ;;;   props  -- n-prop floats per vertex, position first: x y z ... (borrowed;
+  ;;;             copied)
+  ;;;   n-prop -- floats per vertex, at least 3
+  ;;;   tris   -- three vertex indices per triangle, counter-clockwise seen
+  ;;;             from outside (borrowed; copied)
+  ;;;
+  ;;; Returns:
+  ;;;   (Ok mesh), or (Err e): (MeshInvalid (MissingPositionProperties)) for
+  ;;;   n-prop under 3, (MeshInvalid (PropertiesWrongLength)) when props is
+  ;;;   not a whole number of vertices, (Malformed ...) when tris is not a
+  ;;;   whole number of triangles, (MeshInvalid (VertexIndexOutOfBounds))
+  ;;;   for an index outside the vertices.  Whether the mesh is a manifold is
+  ;;;   `mesh->solid`'s question.
+  ;;;
+  ;;; Example:
+  ;;;   ;; a tetrahedron with corners on the axes
+  ;;;   (let [p (f32vec-of (:: 0.0 float32) (:: 0.0 float32) (:: 0.0 float32)
+  ;;;                      (:: 1.5 float32) (:: 0.0 float32) (:: 0.0 float32)
+  ;;;                      (:: 0.0 float32) (:: 1.5 float32) (:: 0.0 float32)
+  ;;;                      (:: 0.0 float32) (:: 0.0 float32) (:: 1.5 float32))
+  ;;;         t (i32vec-of (:: 0 int32) (:: 2 int32) (:: 1 int32)
+  ;;;                      (:: 0 int32) (:: 1 int32) (:: 3 int32)
+  ;;;                      (:: 0 int32) (:: 3 int32) (:: 2 int32)
+  ;;;                      (:: 1 int32) (:: 2 int32) (:: 3 int32))]
+  ;;;     (mesh-of-arrays p 3 t))
+  ;;;
+  ;;; Since: M2
+  (defn mesh-of-arrays [^borrow props : F32Vec
+                        n-prop : int
+                        ^borrow tris : I32Vec] : (Result Mesh MeshIoError)
+    (let [problem (__arrays-problem props n-prop tris)]
+      (cond (= problem 0) (ok (__meshgl-of-arrays props n-prop tris))
+            (= problem 1) (err (MeshInvalid (MissingPositionProperties)))
+            (= problem 2) (err (MeshInvalid (PropertiesWrongLength)))
+            (= problem 3) (err (__code->mesh-io-error (- 0
+                                                        (+ (* 16
+                                                             (i32vec-len tris))
+                                                          5))))
+            :else         (err (MeshInvalid (VertexIndexOutOfBounds))))))
+  ;;; mesh-merge -- join the vertices of a mesh that lie on top of each
+  ;;; other along its open edges.
+  ;;;
+  ;;; Formats such as STL store every triangle with its own three vertices,
+  ;;; so nothing is shared and every edge looks open.  Merging records which
+  ;;; vertices coincide (within manifold's tolerance), which is what
+  ;;; `mesh->solid` needs to see a closed solid.  A mesh that is already
+  ;;; manifold comes back unchanged.
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Mesh.
+  ;;;
+  ;;; Example:
+  ;;;   (mesh->solid (mesh-merge triangle-soup))
+  ;;;
+  ;;; Since: M2
+  (defn mesh-merge [m : Mesh] : Mesh
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldMeshGL *g = (ManifoldMeshGL *)(intptr_t)m;
+  ManifoldMeshGL *r = manifold_meshgl_merge(manifold_alloc_meshgl(), g);
+  manifold_delete_meshgl(g);
+  return (intptr_t)r;
+  ```)
+  ;;; mesh-copy -- a second, independent copy of a mesh.
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Mesh; both have to be consumed.
+  ;;;
+  ;;; Example:
+  ;;;   (let [n (mesh-copy m)] ... (mesh-free n))
+  ;;;
+  ;;; Since: M2
+  (defn mesh-copy [^borrow m : Mesh] : Mesh
+    ```c
+    #include <manifold/manifoldc.h>
+  return (intptr_t)manifold_meshgl_copy(manifold_alloc_meshgl(),
+                                        (ManifoldMeshGL *)(intptr_t)m);
+  ```)
+  ;;; mesh-free -- release a mesh.
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   void
+  ;;;
+  ;;; Example:
+  ;;;   (mesh-free m)
+  ;;;
+  ;;; Since: M2
+  (defn mesh-free [m : Mesh] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  manifold_delete_meshgl((ManifoldMeshGL *)(intptr_t)m);
+  ```)
+  ;;; with-mesh -- bind a mesh for a body, then release it.
+  ;;;
+  ;;; `(with-mesh [name init] body...)` is `with-solid` for a Mesh: the body
+  ;;; may borrow `name` but must not consume it.
+  ;;;
+  ;;; Example:
+  ;;;   (with-mesh [m (solid->mesh c)] (mesh-num-vert m))
+  ;;;
+  ;;; Since: M2
+  (defmacro with-mesh [binding & body]
+    `(let [~(first binding) ~(second binding)
+           result#          (do ~@body)]
+       (mesh-free ~(first binding))
+       result#))
+  ;;; mesh-num-vert -- the number of vertices.
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   The vertex count.
+  ;;;
+  ;;; Example:
+  ;;;   (with-mesh [m (solid->mesh c)] (mesh-num-vert m))   ; => 8 for a cube
+  ;;;
+  ;;; Since: M2
+  (defn mesh-num-vert [^borrow m : Mesh] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_meshgl_num_vert((ManifoldMeshGL *)(intptr_t)m);
+  ```)
+  ;;; mesh-num-tri -- the number of triangles.
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   The triangle count.
+  ;;;
+  ;;; Example:
+  ;;;   (with-mesh [m (solid->mesh c)] (mesh-num-tri m))   ; => 12 for a cube
+  ;;;
+  ;;; Since: M2
+  (defn mesh-num-tri [^borrow m : Mesh] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_meshgl_num_tri((ManifoldMeshGL *)(intptr_t)m);
+  ```)
+  ;;; mesh-num-prop -- the number of floats per vertex.
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   At least 3: the position, then any further properties.
+  ;;;
+  ;;; Example:
+  ;;;   (with-mesh [m (solid->mesh c)] (mesh-num-prop m))   ; => 3
+  ;;;
+  ;;; Since: M2
+  (defn mesh-num-prop [^borrow m : Mesh] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_meshgl_num_prop((ManifoldMeshGL *)(intptr_t)m);
+  ```)
+  ;;; __props-len -- the length of a mesh's vertex-property array.
+  (defn __props-len [^borrow m : Mesh] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_meshgl_vert_properties_length((ManifoldMeshGL *)(intptr_t)m);
+  ```)
+  ;;; __copy-props! -- copy a mesh's vertex properties into an F32Vec of
+  ;;; __props-len floats.
+  (defn __copy-props! [^borrow m : Mesh ^borrow v : F32Vec] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  struct { int64_t len; float *data; void *raw; } *b = (void *)(intptr_t)v;
+  if (b->len > 0) manifold_meshgl_vert_properties(b->data, (ManifoldMeshGL *)(intptr_t)m);
+  ```)
+  ;;; mesh-props -- a copy of the vertex properties.
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh F32Vec of (* (mesh-num-vert m) (mesh-num-prop m)) floats,
+  ;;;   vertex by vertex, position first.
+  ;;;
+  ;;; Example:
+  ;;;   (let [p (mesh-props m)] (f32vec-ref p 0))   ; x of the first vertex
+  ;;;
+  ;;; Since: M2
+  (defn mesh-props [^borrow m : Mesh] : F32Vec
+    (let [v (f32vec-new (__props-len m) (:: 0.0 float32))]
+      (__copy-props! m v)
+      v))
+  ;;; __tris-len -- the length of a mesh's triangle-index array.
+  (defn __tris-len [^borrow m : Mesh] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_meshgl_tri_length((ManifoldMeshGL *)(intptr_t)m);
+  ```)
+  ;;; __copy-tris! -- copy a mesh's triangle indices into an I32Vec of
+  ;;; __tris-len ints.
+  (defn __copy-tris! [^borrow m : Mesh ^borrow v : I32Vec] : void
+    ```c
+    #include <stdlib.h>
+  #include <manifold/manifoldc.h>
+  struct { int64_t len; int32_t *data; void *raw; } *b = (void *)(intptr_t)v;
+  if (b->len == 0) return;
+  uint32_t *tv = malloc((size_t)b->len * sizeof *tv);
+  manifold_meshgl_tri_verts(tv, (ManifoldMeshGL *)(intptr_t)m);
+  for (int64_t i = 0; i < b->len; i++) b->data[i] = (int32_t)tv[i];
+  free(tv);
+  ```)
+  ;;; mesh-tris -- a copy of the triangle indices.
+  ;;;
+  ;;; Parameters:
+  ;;;   m -- the mesh (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh I32Vec of (* 3 (mesh-num-tri m)) vertex indices, three per
+  ;;;   triangle, counter-clockwise seen from outside.
+  ;;;
+  ;;; Example:
+  ;;;   (let [t (mesh-tris m)] (i32vec-ref t 0))   ; the first triangle's first vertex
+  ;;;
+  ;;; Since: M2
+  (defn mesh-tris [^borrow m : Mesh] : I32Vec
+    (let [v (i32vec-new (__tris-len m) (:: 0 int32))] (__copy-tris! m v) v)))

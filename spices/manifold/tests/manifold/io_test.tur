@@ -1,0 +1,261 @@
+;; tests/manifold/io_test.tur -- STL and OBJ files, round trips and failures.
+;;
+;; Files go in the system temp directory under a per-process name, and each
+;; test removes what it wrote.
+(defmodule manifold/tests/io
+  (import test/suite :refer [describe it])
+  (import test/assert :refer [assert-eq assert-true])
+  (import test/runner :refer [run-all-status])
+  (import manifold/types :refer [Solid])
+  (import manifold/solid
+    :refer
+    [cube
+     cylinder
+     sphere
+     difference
+     translate
+     union
+     solid-free
+     with-solid
+     volume
+     genus
+     num-tri])
+  (import manifold/error
+    :refer
+    [MeshIoError
+     MeshInvalid
+     CannotOpen
+     Malformed
+     error-name
+     mesh-io-error-message])
+  (import manifold/io :refer [read-stl write-stl read-obj write-obj])
+  (defn near? [a : float b : float tol : float] : bool
+    (and (> a (- b tol)) (< a (+ b tol))))
+  (defn cstr-eq? [a : cstr b : cstr] : bool
+    ```c
+    #include <string.h>
+  return strcmp((const char *)(intptr_t)a, (const char *)(intptr_t)b) == 0;
+  ```)
+  ;; A fresh path in the temp directory; the caller frees it.
+  (defn tmp-path [name : cstr] : cstr
+    ```c
+    #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <unistd.h>
+  const char *dir = getenv("TMPDIR");
+  if (!dir || !*dir) dir = "/tmp";
+  size_t n = strlen(dir) + strlen((const char *)(intptr_t)name) + 64;
+  char *p = malloc(n);
+  snprintf(p, n, "%s/tur-manifold-%ld-%s", dir, (long)getpid(), (const char *)(intptr_t)name);
+  return p;
+  ```)
+  (defn free-path! [path : cstr] : void
+    ```c
+    #include <stdlib.h>
+  free((void *)(intptr_t)path);
+  ```)
+  (defn write-file! [path : cstr text : cstr] : void
+    ```c
+    #include <stdio.h>
+  FILE *fp = fopen((const char *)(intptr_t)path, "wb");
+  if (fp) { fputs((const char *)(intptr_t)text, fp); fclose(fp); }
+  ```)
+  ;; Cut a file down to its first n bytes.
+  (defn truncate-file! [path : cstr n : int] : void
+    ```c
+    #include <unistd.h>
+  (void)truncate((const char *)(intptr_t)path, (off_t)n);
+  ```)
+  (defn remove-file! [path : cstr] : void
+    ```c
+    #include <stdio.h>
+  remove((const char *)(intptr_t)path);
+  ```)
+  ;; What reading a file gives: its volume, or -1.0.
+  (defn read-volume [r : (Result Solid MeshIoError)] : float
+    (match r
+      (Ok s)
+      (let [v (volume s)] (solid-free s) v)
+      (Err e)
+      (do (println (mesh-io-error-message e)) -1.0)))
+  ;; The error a read gives, or None when it succeeds.
+  (defn read-error [r : (Result Solid MeshIoError)] : (Option MeshIoError)
+    (match r (Ok s) (do (solid-free s) (None)) (Err e) (Some e)))
+  (defn malformed-at? [o : (Option MeshIoError) pos : int] : bool
+    (match o
+      (Some e)
+      (match e
+        (Malformed what p)
+        (do (println what) (= p pos))
+        (MeshInvalid s)
+        false
+        (CannotOpen n)
+        false)
+      (None)
+      false))
+  (defn invalid? [o : (Option MeshIoError)] : bool
+    (match o
+      (Some e)
+      (match e
+        (MeshInvalid s)
+        true
+        (Malformed what p)
+        false
+        (CannotOpen n)
+        false)
+      (None)
+      false))
+  (defn __all-tests [] : void
+    (describe "manifold/io STL"
+      (it "a drilled cube survives a binary STL round trip"
+        (let [path (tmp-path "drilled.stl")
+              d    (difference (cube 2.5 2.5 2.5 true)
+                     (cylinder 4.5 0.75 0.75 48 true))
+              v    (volume d)
+              n    (num-tri d)
+              w    (write-stl d path)
+              ok-w (match w (Ok k) (assert-eq n k) (Err e) (assert-true false))]
+          (solid-free d)
+          (let [r  (read-stl path)
+                ok (match r
+                     (Ok s)
+                     (let [a (assert-true (near? (volume s) v 1e-05))
+                           b (assert-eq 1 (genus s))
+                           c (assert-eq n (num-tri s))]
+                       (solid-free s)
+                       (and a (and b c)))
+                     (Err e)
+                     (do
+                       (println (mesh-io-error-message e))
+                       (assert-true false)))]
+            (remove-file! path)
+            (free-path! path)
+            (and ok-w ok))))
+      (it "two separate parts read back as one solid of both volumes"
+        (let [path (tmp-path "two.stl")
+              u    (union (cube 1.5 1.5 1.5 false)
+                     (translate (sphere 0.75 32) 4.5 0.0 0.0))
+              v    (volume u)]
+          (match (write-stl u path)
+            (Ok k)
+            (solid-free u)
+            (Err e)
+            (solid-free u))
+          (let [r (assert-true (near? (read-volume (read-stl path)) v 1e-05))]
+            (remove-file! path)
+            (free-path! path)
+            r)))
+      (it "an ASCII STL is read too"
+        (let [path (tmp-path "tetra-ascii.stl")]
+          (write-file! path
+            "solid tetra\n  facet normal 0 0 -1\n    outer loop\n      vertex 0 0 0\n      vertex 0 1.5 0\n      vertex 1.5 0 0\n    endloop\n  endfacet\n  facet normal 0 -1 0\n    outer loop\n      vertex 0 0 0\n      vertex 1.5 0 0\n      vertex 0 0 1.5\n    endloop\n  endfacet\n  facet normal -1 0 0\n    outer loop\n      vertex 0 0 0\n      vertex 0 0 1.5\n      vertex 0 1.5 0\n    endloop\n  endfacet\n  facet normal 1 1 1\n    outer loop\n      vertex 1.5 0 0\n      vertex 0 1.5 0\n      vertex 0 0 1.5\n    endloop\n  endfacet\nendsolid tetra\n")
+          (let [r (assert-true (near? (read-volume (read-stl path))
+                                 0.5625
+                                 1e-06))]
+            (remove-file! path)
+            (free-path! path)
+            r)))
+      (it "an ASCII STL with a bad number says which line"
+        (let [path (tmp-path "bad-number.stl")]
+          (write-file! path
+            "solid x\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1.5 zero 0\n")
+          (let [r (assert-true (malformed-at? (read-error (read-stl path)) 5))]
+            (remove-file! path)
+            (free-path! path)
+            r)))
+      (it "an ASCII facet with two vertices is Malformed"
+        (let [path (tmp-path "short-facet.stl")]
+          (write-file! path
+            "solid x\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1.5 0 0\n  endloop\n")
+          (let [r (assert-true (malformed-at? (read-error (read-stl path)) 6))]
+            (remove-file! path)
+            (free-path! path)
+            r)))
+      (it "a cut-off binary STL is Malformed at its size, not a crash"
+        (let [path (tmp-path "cut.stl")]
+          (with-solid [c (cube 1.5 1.5 1.5 true)]
+            (match (write-stl c path) (Ok k) k (Err e) -1))
+          (truncate-file! path 300)
+          (let [r (assert-true (malformed-at? (read-error (read-stl path)) 300))]
+            (remove-file! path)
+            (free-path! path)
+            r)))
+      (it "a file that is not STL says so"
+        (let [path (tmp-path "not.stl")]
+          (write-file! path "PK this is a zip, not a mesh")
+          (let [r (assert-true (malformed-at? (read-error (read-stl path)) 0))]
+            (remove-file! path)
+            (free-path! path)
+            r)))
+      (it "triangles that do not close up are MeshInvalid"
+        (let [path (tmp-path "open.stl")]
+          (write-file! path
+            "solid open\n facet normal 0 0 -1\n  outer loop\n   vertex 0 0 0\n   vertex 0 1.5 0\n   vertex 1.5 0 0\n  endloop\n endfacet\nendsolid open\n")
+          (let [r (assert-true (invalid? (read-error (read-stl path))))]
+            (remove-file! path)
+            (free-path! path)
+            r)))
+      (it "a missing file is CannotOpen with ENOENT"
+        (match (read-stl "/nonexistent-dir/tur-manifold/missing.stl")
+          (Ok s)
+          (do (solid-free s) (assert-true false))
+          (Err e)
+          (match e
+            (CannotOpen n)
+            (assert-eq 2 n)
+            (Malformed what p)
+            (assert-true false)
+            (MeshInvalid s)
+            (assert-true false))))
+      (it "writing into a missing directory is CannotOpen"
+        (with-solid [c (cube 1.5 1.5 1.5 true)]
+          (match (write-stl c "/nonexistent-dir/tur-manifold/out.stl")
+            (Ok k)
+            (assert-true false)
+            (Err e)
+            (assert-true (cstr-eq? "No such file or directory"
+                           (mesh-io-error-message e)))))))
+    (describe "manifold/io OBJ"
+      (it "a drilled cube survives an OBJ round trip"
+        (let [path (tmp-path "drilled.obj")
+              d    (difference (cube 2.5 2.5 2.5 true)
+                     (cylinder 4.5 0.75 0.75 48 true))
+              v    (volume d)
+              n    (num-tri d)]
+          (match (write-obj d path)
+            (Ok k)
+            (solid-free d)
+            (Err e)
+            (solid-free d))
+          (let [ok (match (read-obj path)
+                     (Ok s)
+                     (let [a (assert-true (near? (volume s) v 1e-06))
+                           b (assert-eq 1 (genus s))
+                           c (assert-eq n (num-tri s))]
+                       (solid-free s)
+                       (and a (and b c)))
+                     (Err e)
+                     (do
+                       (println (mesh-io-error-message e))
+                       (assert-true false)))]
+            (remove-file! path)
+            (free-path! path)
+            ok)))
+      (it "a face index too large for an int is Malformed, not an abort"
+        (let [path (tmp-path "huge-index.obj")]
+          (write-file! path
+            "v 0 0 0\nv 1.5 0 0\nv 0 1.5 0\nf 1 2 99999999999\n")
+          (let [r (assert-true (malformed-at? (read-error (read-obj path)) 4))]
+            (remove-file! path)
+            (free-path! path)
+            r)))
+      (it "quads are skipped by manifold's reader, so a quad box is not a solid"
+        (let [path (tmp-path "quads.obj")]
+          (write-file! path
+            "v 0 0 0\nv 1.5 0 0\nv 1.5 1.5 0\nv 0 1.5 0\nv 0 0 1.5\nv 1.5 0 1.5\nv 1.5 1.5 1.5\nv 0 1.5 1.5\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n")
+          (let [r (assert-true (invalid? (read-error (read-obj path))))]
+            (remove-file! path)
+            (free-path! path)
+            r)))))
+  (defn main [] : int (__all-tests) (run-all-status)))

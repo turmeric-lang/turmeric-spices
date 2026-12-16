@@ -1,0 +1,882 @@
+;; manifold/cross-section.tur -- 2D regions: polygons with holes, their
+;; booleans, offsets and transforms.
+;;
+;; A CrossSection is owned exactly as a Solid is (manifold/solid):
+;; constructors return a fresh one, operations CONSUME what they take, queries
+;; borrow, `section-free` releases.  `extrude` and `revolve`
+;; (manifold/extrude) lift one into 3D.
+;;
+;; Where a 2D operation has a 3D twin in manifold/solid or manifold/batch it
+;; carries a `section-` prefix -- section-union, section-translate,
+;; section-hull -- so no exported name of this spice collides with another.
+;; turmeric does not yet keep same-named exports of two modules apart: an
+;; alias does not qualify the name, and the module imported last wins
+;; (turmeric docs/reported/module-imports-share-one-namespace.md).  An alias
+;; still reads well; a macro is not reached through one, so refer
+;; `with-section` by name:
+;;
+;;   (import manifold/cross-section :as cs :refer [with-section])
+;;   (cs/section-difference (cs/square 4.5 2.5 true) (cs/circle 0.75 48))
+;;
+;; Points cross the boundary as an F64Vec of x y pairs, from stdlib's numvec;
+;; load it to build one: (load "stdlib/numvec.tur").
+(defmodule manifold/cross-section
+  (import manifold/types :refer [CrossSection CrossSectionVec Rect2])
+  (load "stdlib/numvec.tur")
+  (export FillRule
+    FillEvenOdd
+    FillNonZero
+    FillPositive
+    FillNegative
+    JoinType
+    JoinSquare
+    JoinRound
+    JoinMiter
+    JoinBevel
+    square
+    circle
+    polygon
+    polygons
+    empty-section
+    section-union
+    section-difference
+    section-intersection
+    section-hull
+    section-translate
+    section-rotate
+    section-scale
+    section-mirror
+    section-simplify
+    offset
+    section-copy
+    section-free
+    with-section
+    area
+    section-num-vert
+    num-contour
+    section-empty?
+    bounds
+    contour-points
+    contour-counts
+    section-vec-new
+    section-vec-push!
+    section-vec-len
+    section-vec-get
+    section-vec-free
+    section-union-all
+    section-hull-all
+    section-decompose
+    __fill-rule-code)
+  ;;; FillRule -- which parts of overlapping or nested contours are inside.
+  ;;;
+  ;;;   (FillEvenOdd)  -- inside where an odd number of contours wind around
+  ;;;   (FillNonZero)  -- inside where the winding number is not zero
+  ;;;   (FillPositive) -- inside where it is positive: counter-clockwise
+  ;;;                     contours fill, clockwise ones cut holes.  What
+  ;;;                     manifold uses when it makes a cross-section itself
+  ;;;   (FillNegative) -- inside where it is negative
+  ;;;
+  ;;; Example:
+  ;;;   (cs/polygon pts (cs/FillNonZero))
+  ;;;
+  ;;; Since: M3
+  (defdata ^copy FillRule
+    (FillEvenOdd)
+    (FillNonZero)
+    (FillPositive)
+    (FillNegative))
+  ;;; __fill-rule-code -- a FillRule as manifold's ManifoldFillRule value.
+  (defn __fill-rule-code [r : FillRule] : int
+    (match r (FillEvenOdd) 0 (FillNonZero) 1 (FillPositive) 2 (FillNegative) 3))
+  ;;; JoinType -- how `offset` turns a corner.
+  ;;;
+  ;;;   (JoinSquare) -- cut off square, at the offset distance
+  ;;;   (JoinRound)  -- an arc
+  ;;;   (JoinMiter)  -- extend the edges to meet, up to the miter limit
+  ;;;   (JoinBevel)  -- cut off straight across the corner
+  ;;;
+  ;;; Example:
+  ;;;   (cs/offset r 0.25 (cs/JoinRound) 2.0 0)
+  ;;;
+  ;;; Since: M3
+  (defdata ^copy JoinType (JoinSquare) (JoinRound) (JoinMiter) (JoinBevel))
+  (defn __join-type-code [j : JoinType] : int
+    (match j (JoinSquare) 0 (JoinRound) 1 (JoinMiter) 2 (JoinBevel) 3))
+  ;; -------------------------------------------------------------------------
+  ;; Constructors
+  ;; -------------------------------------------------------------------------
+  ;;; square -- an axis-aligned rectangle.
+  ;;;
+  ;;; Parameters:
+  ;;;   x, y   -- side lengths
+  ;;;   center -- true to centre it on the origin; false to put one corner
+  ;;;             there and the rectangle in the positive quadrant
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/square 4.5 2.5 true)
+  ;;;
+  ;;; Since: M3
+  (defn square [x : float y : float center : bool] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  _Static_assert(MANIFOLD_FILL_RULE_EVEN_ODD == 0 && MANIFOLD_FILL_RULE_NEGATIVE == 3 &&
+                 MANIFOLD_JOIN_TYPE_SQUARE == 0 && MANIFOLD_JOIN_TYPE_BEVEL == 3,
+                 "ManifoldFillRule / ManifoldJoinType numbering changed");
+  return (intptr_t)manifold_cross_section_square(manifold_alloc_cross_section(), x, y,
+                                                 center ? 1 : 0);
+  ```)
+  ;;; circle -- a regular polygon approximating a circle at the origin.
+  ;;;
+  ;;; Parameters:
+  ;;;   radius   -- its radius
+  ;;;   segments -- number of sides; 0 lets manifold choose
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/circle 0.75 48)
+  ;;;
+  ;;; Since: M3
+  (defn circle [radius : float segments : int] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  return (intptr_t)manifold_cross_section_circle(manifold_alloc_cross_section(), radius,
+                                                 (int)segments);
+  ```)
+  ;;; polygon -- a region bounded by one contour.
+  ;;;
+  ;;; Parameters:
+  ;;;   pts  -- the contour's points as x y pairs (borrowed; copied).  An odd
+  ;;;           number of coordinates panics.
+  ;;;   fill -- the FillRule; it matters when the contour crosses itself
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.  Counter-clockwise is positive: under
+  ;;;   (FillPositive) a clockwise contour encloses nothing.
+  ;;;
+  ;;; Example:
+  ;;;   ;; a right triangle with legs of 1.5
+  ;;;   (cs/polygon (f64vec-of 0.0 0.0 1.5 0.0 0.0 1.5) (cs/FillPositive))
+  ;;;
+  ;;; Since: M3
+  (defn polygon [^borrow pts : F64Vec fill : FillRule] : CrossSection
+    (__polygon pts (__fill-rule-code fill)))
+  (defn __polygon [^borrow pts : F64Vec fill : int] : CrossSection
+    ```c
+    #include <stdlib.h>
+  #include <manifold/manifoldc.h>
+  struct { int64_t len; double *data; void *raw; } *p = (void *)(intptr_t)pts;
+  if (p->len % 2 != 0) {
+    tur_panic("polygon: an odd number of coordinates");
+    return 0;
+  }
+  size_t n = (size_t)(p->len / 2);
+  ManifoldVec2 *v = malloc((n ? n : 1) * sizeof *v);
+  for (size_t i = 0; i < n; i++) { v[i].x = p->data[2 * i]; v[i].y = p->data[2 * i + 1]; }
+  ManifoldSimplePolygon *sp = manifold_simple_polygon(manifold_alloc_simple_polygon(), v, n);
+  free(v);
+  ManifoldCrossSection *r = manifold_cross_section_of_simple_polygon(
+      manifold_alloc_cross_section(), sp, (ManifoldFillRule)fill);
+  manifold_delete_simple_polygon(sp);
+  return (intptr_t)r;
+  ```)
+  ;;; polygons -- a region bounded by several contours: outlines and holes.
+  ;;;
+  ;;; Parameters:
+  ;;;   pts    -- every contour's points as x y pairs, one contour after
+  ;;;             another (borrowed; copied)
+  ;;;   counts -- how many points each contour has (borrowed).  They must add
+  ;;;             up to half the length of pts, or it panics.
+  ;;;   fill   -- the FillRule
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   ;; a 3 x 3 square with a 1 x 1 hole: the hole runs clockwise
+  ;;;   (cs/polygons (f64vec-of 0.0 0.0 3.0 0.0 3.0 3.0 0.0 3.0
+  ;;;                           1.0 1.0 1.0 2.0 2.0 2.0 2.0 1.0)
+  ;;;                (i64vec-of 4 4)
+  ;;;                (cs/FillPositive))
+  ;;;
+  ;;; Since: M3
+  (defn polygons [^borrow pts : F64Vec ^borrow counts : I64Vec fill : FillRule] : CrossSection
+    (__polygons pts counts (__fill-rule-code fill)))
+  (defn __polygons [^borrow pts : F64Vec ^borrow counts : I64Vec fill : int] : CrossSection
+    ```c
+    #include <stdlib.h>
+  #include <manifold/manifoldc.h>
+  struct { int64_t len; double *data; void *raw; } *p = (void *)(intptr_t)pts;
+  struct { int64_t len; int64_t *data; void *raw; } *c = (void *)(intptr_t)counts;
+  int64_t total = 0;
+  for (int64_t i = 0; i < c->len; i++) {
+    if (c->data[i] < 0) { tur_panic("polygons: a negative point count"); return 0; }
+    total += c->data[i];
+  }
+  if (total * 2 != p->len) {
+    tur_panic("polygons: the point counts do not add up to the points given");
+    return 0;
+  }
+  size_t nc = (size_t)c->len;
+  ManifoldSimplePolygon **sps = malloc((nc ? nc : 1) * sizeof *sps);
+  size_t at = 0;
+  for (size_t k = 0; k < nc; k++) {
+    size_t n = (size_t)c->data[k];
+    ManifoldVec2 *v = malloc((n ? n : 1) * sizeof *v);
+    for (size_t i = 0; i < n; i++) {
+      v[i].x = p->data[2 * (at + i)];
+      v[i].y = p->data[2 * (at + i) + 1];
+    }
+    sps[k] = manifold_simple_polygon(manifold_alloc_simple_polygon(), v, n);
+    free(v);
+    at += n;
+  }
+  ManifoldPolygons *ps = manifold_polygons(manifold_alloc_polygons(), sps, nc);
+  for (size_t k = 0; k < nc; k++) manifold_delete_simple_polygon(sps[k]);
+  free(sps);
+  ManifoldCrossSection *r = manifold_cross_section_of_polygons(
+      manifold_alloc_cross_section(), ps, (ManifoldFillRule)fill);
+  manifold_delete_polygons(ps);
+  return (intptr_t)r;
+  ```)
+  ;;; empty-section -- the region with nothing in it.
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection; the identity of `union`.
+  ;;;
+  ;;; Example:
+  ;;;   (let [^mut acc (cs/empty-section)] ... acc)
+  ;;;
+  ;;; Since: M3
+  (defn empty-section [] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  return (intptr_t)manifold_cross_section_empty(manifold_alloc_cross_section());
+  ```)
+  ;; -------------------------------------------------------------------------
+  ;; Booleans -- consume both operands
+  ;; -------------------------------------------------------------------------
+  ;;; section-union -- everything inside either region.
+  ;;;
+  ;;; Parameters:
+  ;;;   a, b -- the operands; both are consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-union (cs/square 1.5 1.5 true) (cs/circle 1.0 32))
+  ;;;
+  ;;; Since: M3
+  (defn section-union [a : CrossSection b : CrossSection] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *pa = (ManifoldCrossSection *)(intptr_t)a;
+  ManifoldCrossSection *pb = (ManifoldCrossSection *)(intptr_t)b;
+  ManifoldCrossSection *r = manifold_cross_section_union(manifold_alloc_cross_section(), pa, pb);
+  manifold_delete_cross_section(pa);
+  manifold_delete_cross_section(pb);
+  return (intptr_t)r;
+  ```)
+  ;;; section-difference -- everything inside `a` and outside `b`.
+  ;;;
+  ;;; Parameters:
+  ;;;   a -- the region to cut from; consumed
+  ;;;   b -- the region to remove; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-difference (cs/square 4.5 2.5 true) (cs/circle 0.75 48))
+  ;;;
+  ;;; Since: M3
+  (defn section-difference [a : CrossSection b : CrossSection] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *pa = (ManifoldCrossSection *)(intptr_t)a;
+  ManifoldCrossSection *pb = (ManifoldCrossSection *)(intptr_t)b;
+  ManifoldCrossSection *r =
+      manifold_cross_section_difference(manifold_alloc_cross_section(), pa, pb);
+  manifold_delete_cross_section(pa);
+  manifold_delete_cross_section(pb);
+  return (intptr_t)r;
+  ```)
+  ;;; section-intersection -- everything inside both regions.
+  ;;;
+  ;;; Parameters:
+  ;;;   a, b -- the operands; both are consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection, empty when they do not overlap.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-intersection (cs/square 2.5 2.5 true) (cs/circle 1.5 64))
+  ;;;
+  ;;; Since: M3
+  (defn section-intersection [a : CrossSection b : CrossSection] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *pa = (ManifoldCrossSection *)(intptr_t)a;
+  ManifoldCrossSection *pb = (ManifoldCrossSection *)(intptr_t)b;
+  ManifoldCrossSection *r =
+      manifold_cross_section_intersection(manifold_alloc_cross_section(), pa, pb);
+  manifold_delete_cross_section(pa);
+  manifold_delete_cross_section(pb);
+  return (intptr_t)r;
+  ```)
+  ;;; section-hull -- the convex hull of a region.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh, convex CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-hull (cs/section-union (cs/circle 0.5 32) (cs/section-translate (cs/circle 0.5 32) 2.5 0.0)))
+  ;;;
+  ;;; Since: M3
+  (defn section-hull [s : CrossSection] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldCrossSection *r = manifold_cross_section_hull(manifold_alloc_cross_section(), p);
+  manifold_delete_cross_section(p);
+  return (intptr_t)r;
+  ```)
+  ;; -------------------------------------------------------------------------
+  ;; Transforms and offsets -- consume the region
+  ;; -------------------------------------------------------------------------
+  ;;; section-translate -- move a region.
+  ;;;
+  ;;; Parameters:
+  ;;;   s    -- the region; consumed
+  ;;;   x, y -- the offset
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-translate (cs/circle 0.5 32) 1.5 0.0)
+  ;;;
+  ;;; Since: M3
+  (defn section-translate [s : CrossSection x : float y : float] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldCrossSection *r =
+      manifold_cross_section_translate(manifold_alloc_cross_section(), p, x, y);
+  manifold_delete_cross_section(p);
+  return (intptr_t)r;
+  ```)
+  ;;; section-rotate -- rotate a region about the origin.
+  ;;;
+  ;;; Parameters:
+  ;;;   s   -- the region; consumed
+  ;;;   deg -- the angle in DEGREES, counter-clockwise
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-rotate (cs/square 1.5 0.5 true) 45.0)
+  ;;;
+  ;;; Since: M3
+  (defn section-rotate [s : CrossSection deg : float] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldCrossSection *r = manifold_cross_section_rotate(manifold_alloc_cross_section(), p, deg);
+  manifold_delete_cross_section(p);
+  return (intptr_t)r;
+  ```)
+  ;;; section-scale -- scale a region about the origin.
+  ;;;
+  ;;; Parameters:
+  ;;;   s    -- the region; consumed
+  ;;;   x, y -- the factor along each axis
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-scale (cs/circle 1.0 64) 1.5 0.5)   ; an ellipse
+  ;;;
+  ;;; Since: M3
+  (defn section-scale [s : CrossSection x : float y : float] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldCrossSection *r = manifold_cross_section_scale(manifold_alloc_cross_section(), p, x, y);
+  manifold_delete_cross_section(p);
+  return (intptr_t)r;
+  ```)
+  ;;; section-mirror -- reflect a region in the line through the origin with the
+  ;;; given normal.
+  ;;;
+  ;;; Parameters:
+  ;;;   s      -- the region; consumed
+  ;;;   nx, ny -- the line's normal; the zero vector gives an empty region
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-mirror r 1.0 0.0)   ; flip across the y axis
+  ;;;
+  ;;; Since: M3
+  (defn section-mirror [s : CrossSection nx : float ny : float] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldCrossSection *r =
+      manifold_cross_section_mirror(manifold_alloc_cross_section(), p, nx, ny);
+  manifold_delete_cross_section(p);
+  return (intptr_t)r;
+  ```)
+  ;;; section-simplify -- drop vertices that move the outline by less than epsilon.
+  ;;;
+  ;;; Parameters:
+  ;;;   s       -- the region; consumed
+  ;;;   epsilon -- the largest deviation allowed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-simplify (cs/circle 1.5 512) 0.01)
+  ;;;
+  ;;; Since: M3
+  (defn section-simplify [s : CrossSection epsilon : float] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldCrossSection *r =
+      manifold_cross_section_simplify(manifold_alloc_cross_section(), p, epsilon);
+  manifold_delete_cross_section(p);
+  return (intptr_t)r;
+  ```)
+  ;;; offset -- grow (or, with a negative delta, shrink) a region.
+  ;;;
+  ;;; Parameters:
+  ;;;   s           -- the region; consumed
+  ;;;   delta       -- how far every edge moves outward
+  ;;;   join        -- how corners are turned: a JoinType
+  ;;;   miter-limit -- for (JoinMiter), how far a corner may extend, as a
+  ;;;                  multiple of delta (2.0 is usual); ignored otherwise
+  ;;;   segments    -- sides of a full circle for (JoinRound); 0 lets
+  ;;;                  manifold choose
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   ;; round off a square's corners by growing it 0.25
+  ;;;   (cs/offset (cs/square 1.5 1.5 true) 0.25 (cs/JoinRound) 2.0 64)
+  ;;;
+  ;;; Since: M3
+  (defn offset [s : CrossSection
+                delta : float
+                join : JoinType
+                miter-limit : float
+                segments : int] : CrossSection
+    (__offset s delta (__join-type-code join) miter-limit segments))
+  (defn __offset [s : CrossSection
+                  delta : float
+                  join : int
+                  miter-limit : float
+                  segments : int] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldCrossSection *r = manifold_cross_section_offset(
+      manifold_alloc_cross_section(), p, delta, (ManifoldJoinType)join, miter_limit,
+      (int)segments);
+  manifold_delete_cross_section(p);
+  return (intptr_t)r;
+  ```)
+  ;; -------------------------------------------------------------------------
+  ;; Copying and releasing
+  ;; -------------------------------------------------------------------------
+  ;;; section-copy -- a second handle to the same region.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection; both have to be consumed.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-union (cs/section-copy r) (cs/section-translate (cs/section-copy r) 2.5 0.0))
+  ;;;
+  ;;; Since: M3
+  (defn section-copy [^borrow s : CrossSection] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  return (intptr_t)manifold_cross_section_copy(manifold_alloc_cross_section(),
+                                               (ManifoldCrossSection *)(intptr_t)s);
+  ```)
+  ;;; section-free -- release a region.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   void
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-free r)
+  ;;;
+  ;;; Since: M3
+  (defn section-free [s : CrossSection] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  manifold_delete_cross_section((ManifoldCrossSection *)(intptr_t)s);
+  ```)
+  ;;; with-section -- bind a region for a body, then release it.
+  ;;;
+  ;;; Refer it by name, `:refer [with-section]`: a macro is not reached
+  ;;; through the module's alias.
+  ;;;
+  ;;; Example:
+  ;;;   (with-section [r (cs/circle 1.5 64)] (cs/area r))
+  ;;;
+  ;;; Since: M3
+  (defmacro with-section [binding & body]
+    `(let [~(first binding) ~(second binding)
+           result#          (do ~@body)]
+       (section-free ~(first binding))
+       result#))
+  ;; -------------------------------------------------------------------------
+  ;; Queries -- borrow the region
+  ;; -------------------------------------------------------------------------
+  ;;; area -- the area enclosed, holes subtracted.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   The area.
+  ;;;
+  ;;; Example:
+  ;;;   (with-section [r (cs/square 2.5 1.5 true)] (cs/area r))   ; => 3.75
+  ;;;
+  ;;; Since: M3
+  (defn area [^borrow s : CrossSection] : float
+    ```c
+    #include <manifold/manifoldc.h>
+  return manifold_cross_section_area((ManifoldCrossSection *)(intptr_t)s);
+  ```)
+  ;;; section-num-vert -- the number of vertices on all contours.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   The count.
+  ;;;
+  ;;; Example:
+  ;;;   (with-section [r (cs/square 2.5 1.5 true)] (cs/section-num-vert r))   ; => 4
+  ;;;
+  ;;; Since: M3
+  (defn section-num-vert [^borrow s : CrossSection] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_cross_section_num_vert((ManifoldCrossSection *)(intptr_t)s);
+  ```)
+  ;;; num-contour -- the number of contours, outlines and holes together.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   The count.
+  ;;;
+  ;;; Example:
+  ;;;   (with-section [r (cs/section-difference (cs/square 2.5 2.5 true) (cs/circle 0.5 32))]
+  ;;;     (cs/num-contour r))   ; => 2
+  ;;;
+  ;;; Since: M3
+  (defn num-contour [^borrow s : CrossSection] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_cross_section_num_contour((ManifoldCrossSection *)(intptr_t)s);
+  ```)
+  ;;; section-empty? -- whether the region has no area.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   true when it is empty.
+  ;;;
+  ;;; Example:
+  ;;;   (with-section [r (cs/empty-section)] (cs/section-empty? r))   ; => true
+  ;;;
+  ;;; Since: M3
+  (defn section-empty? [^borrow s : CrossSection] : bool
+    ```c
+    #include <manifold/manifoldc.h>
+  return manifold_cross_section_is_empty((ManifoldCrossSection *)(intptr_t)s) != 0;
+  ```)
+  (defn __bound [^borrow s : CrossSection which : int] : float
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldRect *r = manifold_cross_section_bounds(manifold_alloc_rect(),
+                                                  (ManifoldCrossSection *)(intptr_t)s);
+  ManifoldVec2 lo = manifold_rect_min(r), hi = manifold_rect_max(r);
+  manifold_delete_rect(r);
+  switch (which) {
+    case 0: return lo.x;
+    case 1: return lo.y;
+    case 2: return hi.x;
+    default: return hi.y;
+  }
+  ```)
+  ;;; bounds -- the smallest axis-aligned rectangle around a region.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A Rect2.  An empty region's bounds are not finite.
+  ;;;
+  ;;; Example:
+  ;;;   (.max-x (cs/bounds r))
+  ;;;
+  ;;; Since: M3
+  (defn bounds [^borrow s : CrossSection] : Rect2
+    (Rect2 (__bound s 0) (__bound s 1) (__bound s 2) (__bound s 3)))
+  (defn __contour-total [^borrow s : CrossSection] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldPolygons *ps = manifold_cross_section_to_polygons(manifold_alloc_polygons(),
+                                                            (ManifoldCrossSection *)(intptr_t)s);
+  size_t n = manifold_polygons_length(ps), total = 0;
+  for (size_t k = 0; k < n; k++) total += manifold_polygons_simple_length(ps, k);
+  manifold_delete_polygons(ps);
+  return (int64_t)total;
+  ```)
+  (defn __copy-contour-points! [^borrow s : CrossSection ^borrow out : F64Vec] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  struct { int64_t len; double *data; void *raw; } *o = (void *)(intptr_t)out;
+  ManifoldPolygons *ps = manifold_cross_section_to_polygons(manifold_alloc_polygons(),
+                                                            (ManifoldCrossSection *)(intptr_t)s);
+  size_t n = manifold_polygons_length(ps), at = 0;
+  for (size_t k = 0; k < n; k++) {
+    size_t m = manifold_polygons_simple_length(ps, k);
+    for (size_t i = 0; i < m && (int64_t)(2 * at + 1) < o->len; i++, at++) {
+      ManifoldVec2 v = manifold_polygons_get_point(ps, k, i);
+      o->data[2 * at] = v.x;
+      o->data[2 * at + 1] = v.y;
+    }
+  }
+  manifold_delete_polygons(ps);
+  ```)
+  ;;; contour-points -- every contour's points, as x y pairs.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh F64Vec: the contours one after another, in the order and with
+  ;;;   the sizes `contour-counts` gives.  Outlines run counter-clockwise,
+  ;;;   holes clockwise.
+  ;;;
+  ;;; Example:
+  ;;;   (let [p (cs/contour-points r)] (f64vec-ref p 0))   ; x of the first point
+  ;;;
+  ;;; Since: M3
+  (defn contour-points [^borrow s : CrossSection] : F64Vec
+    (let [v (f64vec-new (* 2 (__contour-total s)) 0.0)]
+      (__copy-contour-points! s v)
+      v))
+  (defn __copy-contour-counts! [^borrow s : CrossSection ^borrow out : I64Vec] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  struct { int64_t len; int64_t *data; void *raw; } *o = (void *)(intptr_t)out;
+  ManifoldPolygons *ps = manifold_cross_section_to_polygons(manifold_alloc_polygons(),
+                                                            (ManifoldCrossSection *)(intptr_t)s);
+  size_t n = manifold_polygons_length(ps);
+  for (size_t k = 0; k < n && (int64_t)k < o->len; k++)
+    o->data[k] = (int64_t)manifold_polygons_simple_length(ps, k);
+  manifold_delete_polygons(ps);
+  ```)
+  ;;; contour-counts -- how many points each contour has.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh I64Vec with one count per contour (`num-contour` of them).
+  ;;;
+  ;;; Example:
+  ;;;   (let [n (cs/contour-counts r)] (i64vec-len n))   ; how many contours
+  ;;;
+  ;;; Since: M3
+  (defn contour-counts [^borrow s : CrossSection] : I64Vec
+    (let [v (i64vec-new (num-contour s) 0)] (__copy-contour-counts! s v) v))
+  ;; -------------------------------------------------------------------------
+  ;; Lists of regions and the batch operations
+  ;; -------------------------------------------------------------------------
+  ;;; section-vec-new -- an empty list of regions.
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSectionVec.  Consume it with `union-all`, `hull-all` or
+  ;;;   `section-vec-free`.
+  ;;;
+  ;;; Example:
+  ;;;   (let [v (cs/section-vec-new)] ... (cs/section-union-all v))
+  ;;;
+  ;;; Since: M3
+  (defn section-vec-new [] : CrossSectionVec
+    ```c
+    #include <manifold/manifoldc.h>
+  return (intptr_t)manifold_cross_section_empty_vec(manifold_alloc_cross_section_vec());
+  ```)
+  ;;; section-vec-push! -- append a region to a list.
+  ;;;
+  ;;; Parameters:
+  ;;;   v -- the list (borrowed)
+  ;;;   s -- the region; consumed -- the list owns it from here
+  ;;;
+  ;;; Returns:
+  ;;;   void
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-vec-push! v (cs/circle 0.5 32))
+  ;;;
+  ;;; Since: M3
+  (defn section-vec-push! [^borrow v : CrossSectionVec s : CrossSection] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  manifold_cross_section_vec_push_back((ManifoldCrossSectionVec *)(intptr_t)v, p);
+  manifold_delete_cross_section(p);
+  ```)
+  ;;; section-vec-len -- the number of regions in a list.
+  ;;;
+  ;;; Parameters:
+  ;;;   v -- the list (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   The count.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-vec-len v)
+  ;;;
+  ;;; Since: M3
+  (defn section-vec-len [^borrow v : CrossSectionVec] : int
+    ```c
+    #include <manifold/manifoldc.h>
+  return (int64_t)manifold_cross_section_vec_length((ManifoldCrossSectionVec *)(intptr_t)v);
+  ```)
+  ;;; section-vec-get -- a handle to one region of a list.
+  ;;;
+  ;;; Parameters:
+  ;;;   v -- the list (borrowed); it keeps its own copy
+  ;;;   i -- zero-based index
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection; an index outside the list gives an empty one.
+  ;;;
+  ;;; Example:
+  ;;;   (let [first-piece (cs/section-vec-get pieces 0)] ...)
+  ;;;
+  ;;; Since: M3
+  (defn section-vec-get [^borrow v : CrossSectionVec i : int] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSectionVec *pv = (ManifoldCrossSectionVec *)(intptr_t)v;
+  if (i < 0 || (size_t)i >= manifold_cross_section_vec_length(pv))
+    return (intptr_t)manifold_cross_section_empty(manifold_alloc_cross_section());
+  return (intptr_t)manifold_cross_section_vec_get(manifold_alloc_cross_section(), pv, (size_t)i);
+  ```)
+  ;;; section-vec-free -- release a list and every region in it.
+  ;;;
+  ;;; Parameters:
+  ;;;   v -- the list; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   void
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-vec-free pieces)
+  ;;;
+  ;;; Since: M3
+  (defn section-vec-free [v : CrossSectionVec] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  manifold_delete_cross_section_vec((ManifoldCrossSectionVec *)(intptr_t)v);
+  ```)
+  ;;; section-union-all -- the union of every region in a list.
+  ;;;
+  ;;; Parameters:
+  ;;;   v -- the list; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSection; empty for an empty list.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-union-all v)
+  ;;;
+  ;;; Since: M3
+  (defn section-union-all [v : CrossSectionVec] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSectionVec *pv = (ManifoldCrossSectionVec *)(intptr_t)v;
+  ManifoldCrossSection *r = manifold_cross_section_batch_boolean(
+      manifold_alloc_cross_section(), pv, MANIFOLD_ADD);
+  manifold_delete_cross_section_vec(pv);
+  return (intptr_t)r;
+  ```)
+  ;;; section-hull-all -- the convex hull around every region in a list.
+  ;;;
+  ;;; Parameters:
+  ;;;   v -- the list; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh, convex CrossSection.
+  ;;;
+  ;;; Example:
+  ;;;   (cs/section-hull-all v)
+  ;;;
+  ;;; Since: M3
+  (defn section-hull-all [v : CrossSectionVec] : CrossSection
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSectionVec *pv = (ManifoldCrossSectionVec *)(intptr_t)v;
+  ManifoldCrossSection *r = manifold_cross_section_batch_hull(manifold_alloc_cross_section(), pv);
+  manifold_delete_cross_section_vec(pv);
+  return (intptr_t)r;
+  ```)
+  ;;; section-decompose -- split a region into its connected pieces, each outline
+  ;;; with its own holes.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the region; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh CrossSectionVec, one region per piece.
+  ;;;
+  ;;; Example:
+  ;;;   (let [pieces (cs/section-decompose r) n (cs/section-vec-len pieces)]
+  ;;;     (cs/section-vec-free pieces)
+  ;;;     n)
+  ;;;
+  ;;; Since: M3
+  (defn section-decompose [s : CrossSection] : CrossSectionVec
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldCrossSection *p = (ManifoldCrossSection *)(intptr_t)s;
+  ManifoldCrossSectionVec *r =
+      manifold_cross_section_decompose(manifold_alloc_cross_section_vec(), p);
+  manifold_delete_cross_section(p);
+  return (intptr_t)r;
+  ```))

@@ -1,0 +1,154 @@
+;; manifold/io.tur -- solids to and from STL and OBJ files.
+;;
+;; STL is read and written here, binary or ASCII on the way in and binary on
+;; the way out.  STL gives every triangle its own three vertices, so a reader
+;; merges the ones that coincide (`mesh-merge`) before asking whether the
+;; result is a solid.  OBJ goes through manifold's own reader and writer.
+;;
+;; Every reader returns (Result Solid MeshIoError): CannotOpen with the C
+;; errno, Malformed when the bytes are not the format, MeshInvalid when they
+;; are but do not describe a closed solid.  Writers return the number of
+;; triangles written.
+;;
+;; The file work is C, in c/manifold/turmanifold.c: a spice module cannot
+;; load stdlib's io.tur, and manifold's OBJ writer needs a C callback.  The C
+;; side reports an error as one int (turmanifold.h); manifold/error turns it
+;; into a MeshIoError.
+(defmodule manifold/io
+  (import manifold/types :refer [Solid])
+  (import manifold/error
+    :refer
+    [SolidError MeshIoError MeshInvalid __code->mesh-io-error])
+  (import manifold/solid :refer [solid-check])
+  (export read-stl write-stl read-obj write-obj)
+  ;;; __check-read -- a solid a C reader built, or its error, as a
+  ;;; MeshIoError result.
+  (defn __check-read [r : (Result Solid int)] : (Result Solid MeshIoError)
+    (match r
+      (Ok s)
+      (match (solid-check s) (Ok t) (ok t) (Err e) (err (MeshInvalid e)))
+      (Err code)
+      (err (__code->mesh-io-error code))))
+  ;;; __write-result -- a C writer's triangle count, or its error.
+  (defn __write-result [r : (Result int int)] : (Result int MeshIoError)
+    (match r (Ok n) (ok n) (Err code) (err (__code->mesh-io-error code))))
+  ;;; __read-stl-raw -- parse an STL file into a merged, unchecked solid.
+  (defn __read-stl-raw [path : cstr] : (Result Solid int)
+    ```c
+    #include "manifold/turmanifold.h"
+  ManifoldManifold *s = NULL;
+  int64_t e = turmanifold_read_stl((const char *)(intptr_t)path, &s);
+  if (e) return tur_err_int(e);
+  return tur_ok_ptr(s);
+  ```)
+  ;;; read-stl -- a solid from an STL file, binary or ASCII.
+  ;;;
+  ;;; Coinciding vertices are merged, so a well-formed STL of a closed part
+  ;;; reads as a solid.  A binary file is recognized by its size matching
+  ;;; the triangle count in its header, an ASCII one by starting with
+  ;;; `solid`.
+  ;;;
+  ;;; Parameters:
+  ;;;   path -- the file to read
+  ;;;
+  ;;; Returns:
+  ;;;   (Ok solid), or (Err e) with e a MeshIoError: CannotOpen, Malformed
+  ;;;   (not STL, a cut-off binary file, a bad ASCII line), or MeshInvalid
+  ;;;   when the triangles do not close up into a solid.
+  ;;;
+  ;;; Example:
+  ;;;   (match (read-stl "part.stl")
+  ;;;     (Ok s)  (let [v (volume s)] (solid-free s) v)
+  ;;;     (Err e) (do (println (mesh-io-error-message e)) 0.0))
+  ;;;
+  ;;; Since: M2
+  (defn read-stl [path : cstr] : (Result Solid MeshIoError)
+    (__check-read (__read-stl-raw path)))
+  ;;; __write-stl-raw -- write a solid's mesh as binary STL.
+  (defn __write-stl-raw [^borrow s : Solid path : cstr] : (Result int int)
+    ```c
+    #include "manifold/turmanifold.h"
+  int64_t n = 0;
+  int64_t e = turmanifold_write_stl((ManifoldManifold *)(intptr_t)s,
+                                    (const char *)(intptr_t)path, &n);
+  if (e) return tur_err_int(e);
+  return tur_ok_int(n);
+  ```)
+  ;;; write-stl -- write a solid to a binary STL file.
+  ;;;
+  ;;; Each triangle carries the unit normal of its own plane, as slicers
+  ;;; expect.  Forces the solid's evaluation.
+  ;;;
+  ;;; Parameters:
+  ;;;   s    -- the solid (borrowed)
+  ;;;   path -- the file to create or replace
+  ;;;
+  ;;; Returns:
+  ;;;   (Ok triangles-written), or (Err (CannotOpen errno)).
+  ;;;
+  ;;; Example:
+  ;;;   (with-solid [plate (difference (cube 4.5 2.5 0.5 true)
+  ;;;                                  (cylinder 1.5 0.75 0.75 48 true))]
+  ;;;     (write-stl plate "plate.stl"))
+  ;;;
+  ;;; Since: M2
+  (defn write-stl [^borrow s : Solid path : cstr] : (Result int MeshIoError)
+    (__write-result (__write-stl-raw s path)))
+  ;;; __read-obj-raw -- read an OBJ file through manifold's reader.
+  (defn __read-obj-raw [path : cstr] : (Result Solid int)
+    ```c
+    #include "manifold/turmanifold.h"
+  ManifoldManifold *s = NULL;
+  int64_t e = turmanifold_read_obj((const char *)(intptr_t)path, &s);
+  if (e) return tur_err_int(e);
+  return tur_ok_ptr(s);
+  ```)
+  ;;; read-obj -- a solid from a Wavefront OBJ file.
+  ;;;
+  ;;; Reads `v` and `f` lines through manifold's own OBJ reader, which is
+  ;;; meant for the files `write-obj` writes.  It takes only triangles,
+  ;;; `f a b c` with absolute 1-based indices (`a/t/n` forms are fine): a
+  ;;; quad or larger face, or a relative (negative) index, is skipped without
+  ;;; a word, which usually leaves the mesh open, so the read then fails as
+  ;;; (MeshInvalid (NotManifold)).
+  ;;;
+  ;;; Parameters:
+  ;;;   path -- the file to read
+  ;;;
+  ;;; Returns:
+  ;;;   (Ok solid), or (Err e) with e a MeshIoError: CannotOpen, Malformed for
+  ;;;   a face index too large for an int, or MeshInvalid when the faces do
+  ;;;   not close up into a solid.
+  ;;;
+  ;;; Example:
+  ;;;   (match (read-obj "part.obj")
+  ;;;     (Ok s)  (let [g (genus s)] (solid-free s) g)
+  ;;;     (Err e) -1)
+  ;;;
+  ;;; Since: M2
+  (defn read-obj [path : cstr] : (Result Solid MeshIoError)
+    (__check-read (__read-obj-raw path)))
+  ;;; __write-obj-raw -- write a solid through manifold's OBJ writer.
+  (defn __write-obj-raw [^borrow s : Solid path : cstr] : (Result int int)
+    ```c
+    #include "manifold/turmanifold.h"
+  ManifoldManifold *m = (ManifoldManifold *)(intptr_t)s;
+  int64_t e = turmanifold_write_obj(m, (const char *)(intptr_t)path);
+  if (e) return tur_err_int(e);
+  return tur_ok_int((int64_t)manifold_num_tri(m));
+  ```)
+  ;;; write-obj -- write a solid to a Wavefront OBJ file.
+  ;;;
+  ;;; Parameters:
+  ;;;   s    -- the solid (borrowed)
+  ;;;   path -- the file to create or replace
+  ;;;
+  ;;; Returns:
+  ;;;   (Ok triangles-written), or (Err (CannotOpen errno)).
+  ;;;
+  ;;; Example:
+  ;;;   (with-solid [t (tetrahedron)] (write-obj t "tetra.obj"))
+  ;;;
+  ;;; Since: M2
+  (defn write-obj [^borrow s : Solid path : cstr] : (Result int MeshIoError)
+    (__write-result (__write-obj-raw s path))))
