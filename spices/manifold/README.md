@@ -4,12 +4,12 @@ Solid modeling for Turmeric: constructive solid geometry on meshes that are
 guaranteed to stay manifold (watertight, no self-intersections), wrapping
 [Manifold](https://github.com/elalish/manifold) through its C API.
 
-> **Status: 0.5.0, pre-1.0.** Primitives, booleans, transforms, hulls,
+> **Status: 0.6.0, pre-1.0.** Primitives, booleans, transforms, hulls,
 > splits, Minkowski sums, refinement and smoothing, queries and ray casts,
-> batch operations, typed errors, meshes, STL and OBJ files, and 2D
-> cross-sections with extrude, revolve, slice and project. Level sets and a
-> raylib viewer are not here yet. Built and tested on Linux x86-64 and macOS
-> arm64.
+> batch operations, typed errors, meshes, STL and OBJ files, 2D
+> cross-sections with extrude, revolve, slice and project, level sets, warps,
+> per-vertex properties, and progress and cancellation. A raylib viewer is not
+> here yet. Built and tested on Linux x86-64 and macOS arm64.
 
 ## Install
 
@@ -320,6 +320,64 @@ A twisted `extrude` builds each layer's sides from flat triangles, so its
 volume overshoots the untwisted prism's by roughly 1 / `slices`: give a
 large twist more slices.
 
+## Shapes from functions
+
+`manifold/sdf` builds a solid from a function of position:
+
+```turmeric
+(import manifold/sdf :refer [level-set])
+(load "stdlib/math.tur")   ; sqrt
+
+(let [r 1.5]
+  (level-set (fn [x : float y : float z : float] : float
+               (- r (sqrt (+ (* x x) (+ (* y y) (* z z))))))
+             (Box3 -2.0 -2.0 -2.0 2.0 2.0 2.0)
+             0.05
+             0.0
+             -1.0))
+```
+
+```sweet-exp
+import manifold/sdf :refer [level-set]
+load "stdlib/math.tur"   ; sqrt
+
+let [r 1.5]
+  level-set (fn [x : float y : float z : float] : float
+              {r - sqrt({{x * x} + {{y * y} + {z * z}}})})
+            Box3(-2.0 -2.0 -2.0 2.0 2.0 2.0)
+            0.05
+            0.0
+            -1.0
+```
+
+The function is **positive inside** the solid and negative outside -- the
+reverse of the usual signed-distance convention -- so a sphere of radius `r`
+is `r` minus the distance from the origin. The other arguments are the box to
+sample, the grid spacing (roughly the longest triangle edge), the level to
+draw the surface at, and a tolerance (-1.0 to interpolate).
+
+| Function | Calls its function(s) |
+|---|---|
+| `level-set` | on the calling thread |
+| `level-set-par` | on manifold's oneTBB worker threads, several at once |
+| `warp` | one function per new coordinate, `(fn [x y z] new-x)` and so on; worker threads |
+| `set-properties` | `(fn [i x y z] value)` for property `i` of each vertex; worker threads |
+
+Every one of these functions is typed `#fx{}`: it may compute and allocate,
+but not perform an effect (print, touch a file, raise one of your own). The
+compiler checks that (`TUR-E0009`); manifold calls the function from C,
+where nothing could handle one. One that runs on the worker threads must
+also be safe to call concurrently: reading what it captured is, writing to a
+captured `^mut` binding is not. With pure and allocating closures, the
+parallel calls were measured clean under ThreadSanitizer.
+
+`manifold/context` watches and stops a long evaluation. Attach an
+`ExecContext` with `with-context` to the solid you are about to check;
+`solid-check` then reports progress through it and stops once
+`context-cancel!` is called, from any thread, leaving
+`(Err (Cancelled))`. The solid keeps its own reference, so `context-free`
+is safe at any time.
+
 ## Meshes and files
 
 `manifold/io` reads and writes STL and OBJ files:
@@ -379,7 +437,10 @@ they belong to oneTBB.
 
 What this does not make safe is your own threads. The spice has only been
 tested with each `Solid` used from the thread that made it, and says nothing
-about handing one to another Turmeric thread.
+about handing one to another Turmeric thread. The exceptions are the
+functions you hand `level-set-par`, `warp` and `set-properties`, which run
+on oneTBB's threads (see "Shapes from functions"), and `context-cancel!`
+and `context-progress`, which are meant to be called from another thread.
 
 oneTBB is compiled in as a static archive (`MANIFOLD_USE_BUILTIN_TBB=ON`), so
 nothing has to be installed first. Manifold warns that a static oneTBB can

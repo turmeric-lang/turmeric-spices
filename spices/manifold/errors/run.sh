@@ -135,6 +135,12 @@ expect_reject manifold-solid-pair-one-field.tur TUR-E0100 \
 expect_reject manifold-ray-hits-leak.tur TUR-E0100 \
   'linear value '"'"'h'"'"' dropped without being consumed' \
   'the hits of a ray cast must be freed'
+expect_reject manifold-sdf-effectful-callback.tur TUR-E0009 \
+  "argument's row {IO} is not a subset of parameter's declared row {}" \
+  'a level-set function may not perform effects'
+expect_reject manifold-context-leak.tur TUR-E0100 \
+  'linear value '"'"'c'"'"' dropped without being consumed' \
+  'an ExecContext must be freed'
 
 echo "1..$n"
 if [ "$fail" -ne 0 ]; then

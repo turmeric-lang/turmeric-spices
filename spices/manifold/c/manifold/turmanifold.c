@@ -281,3 +281,34 @@ int64_t turmanifold_write_obj(ManifoldManifold *m, const char *path) {
     if (fclose(fp) != 0 && !e) e = os_error();
     return e;
 }
+
+/* ---- callbacks ------------------------------------------------------------
+ * Under MANIFOLD_PAR these may run on oneTBB worker threads, several at once:
+ * level-set-par, warp and set-properties do.  They only read their context,
+ * but for the TSan-only counter in turmanifold.h. */
+
+double turmanifold_sdf_call(double x, double y, double z, void *ctx) {
+    turmanifold_fn3 *f = ctx;
+    double r = f->fn(f->env, x, y, z);
+    TURMANIFOLD_CALLED(f);
+    return r;
+}
+
+ManifoldVec3 turmanifold_warp_call(double x, double y, double z, void *ctx) {
+    turmanifold_warp3 *w = ctx;
+    ManifoldVec3 r;
+    r.x = w->x.fn(w->x.env, x, y, z);
+    r.y = w->y.fn(w->y.env, x, y, z);
+    r.z = w->z.fn(w->z.env, x, y, z);
+    TURMANIFOLD_CALLED(&w->x);
+    return r;
+}
+
+void turmanifold_props_call(double *new_prop, ManifoldVec3 position, const double *old_prop,
+                            void *ctx) {
+    turmanifold_fn4 *f = ctx;
+    (void)old_prop;
+    for (int i = 0; i < f->n; i++)
+        new_prop[i] = f->fn(f->env, (int64_t)i, position.x, position.y, position.z);
+    TURMANIFOLD_CALLED(f);
+}

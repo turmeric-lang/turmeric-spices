@@ -1,0 +1,120 @@
+;; manifold/context.tur -- watch a long evaluation, and stop it.
+;;
+;; Manifold evaluates lazily: booleans build a tree, and the work happens at
+;; the first query.  Attach an ExecContext to a solid with `with-context`,
+;; and the evaluation that `solid-check` (or `solid-status`) then forces
+;; reports its progress through the context and stops once it is
+;; cancelled.  `context-cancel!` and `context-progress` may be called from
+;; another thread while that runs.
+(defmodule manifold/context
+  (import manifold/types :refer [Solid ExecContext])
+  (export context-new
+    context-cancel!
+    context-cancelled?
+    context-progress
+    context-free
+    with-context)
+  ;;; context-new -- a fresh, uncancelled context.
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh ExecContext; release it with `context-free`.
+  ;;;
+  ;;; Since: M5
+  (defn context-new [] : ExecContext
+    ```c
+    #include <manifold/manifoldc.h>
+  return (intptr_t)manifold_execution_context(manifold_alloc_execution_context());
+  ```)
+  ;;; context-cancel! -- ask the evaluation watching this context to stop.
+  ;;;
+  ;;; Safe from any thread, and idempotent.  Cancellation is sticky: every
+  ;;; later evaluation attached to the context stops too, and the solids it
+  ;;; leaves report (Some (Cancelled)).
+  ;;;
+  ;;; Parameters:
+  ;;;   c -- the context (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   void
+  ;;;
+  ;;; Since: M5
+  (defn context-cancel! [^borrow c : ExecContext] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  manifold_execution_context_cancel((ManifoldExecutionContext *)(intptr_t)c);
+  ```)
+  ;;; context-cancelled? -- whether cancellation has been asked for.
+  ;;;
+  ;;; Parameters:
+  ;;;   c -- the context (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   true after `context-cancel!`.
+  ;;;
+  ;;; Since: M5
+  (defn context-cancelled? [^borrow c : ExecContext] : bool
+    ```c
+    #include <manifold/manifoldc.h>
+  return manifold_execution_context_cancelled((ManifoldExecutionContext *)(intptr_t)c) != 0;
+  ```)
+  ;;; context-progress -- how far the watched evaluation has got.
+  ;;;
+  ;;; Parameters:
+  ;;;   c -- the context (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   From 0.0 (not started) to 1.0 (done).
+  ;;;
+  ;;; Since: M5
+  (defn context-progress [^borrow c : ExecContext] : float
+    ```c
+    #include <manifold/manifoldc.h>
+  return manifold_execution_context_progress((ManifoldExecutionContext *)(intptr_t)c);
+  ```)
+  ;;; context-free -- release a context.
+  ;;;
+  ;;; Solids it was attached to keep their own reference, so this is safe at
+  ;;; any time.
+  ;;;
+  ;;; Parameters:
+  ;;;   c -- the context; consumed
+  ;;;
+  ;;; Returns:
+  ;;;   void
+  ;;;
+  ;;; Since: M5
+  (defn context-free [c : ExecContext] : void
+    ```c
+    #include <manifold/manifoldc.h>
+  manifold_delete_execution_context((ManifoldExecutionContext *)(intptr_t)c);
+  ```)
+  ;;; with-context -- attach a context to a solid's coming evaluation.
+  ;;;
+  ;;; The next evaluation of the result -- `solid-check`, `solid-status`, a
+  ;;; refine -- reports to the context and stops if it is cancelled.
+  ;;; Booleans and transforms on the result do not carry it on: attach it to
+  ;;; the solid you are about to check.
+  ;;;
+  ;;; Parameters:
+  ;;;   s -- the solid; consumed
+  ;;;   c -- the context (borrowed)
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid, the same shape, watched by c.
+  ;;;
+  ;;; Example:
+  ;;;   (let [c (context-new)
+  ;;;         r (solid-check (with-context (union a b) c))]
+  ;;;     (context-free c)
+  ;;;     r)
+  ;;;
+  ;;; Since: M5
+  (defn with-context [s : Solid ^borrow c : ExecContext] : Solid
+    ```c
+    #include <manifold/manifoldc.h>
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_with_context(manifold_alloc_manifold(), p,
+                                              (ManifoldExecutionContext *)(intptr_t)c);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```))

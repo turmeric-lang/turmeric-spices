@@ -1,0 +1,201 @@
+;; manifold/sdf.tur -- solids from functions: level sets, warps, and
+;; per-vertex properties.
+;;
+;; Each takes a Turmeric function that manifold calls back many times.  The
+;; functions are typed #fx{}: they may compute and allocate, but not perform
+;; an effect (print, read a file, raise a custom effect), which the compiler
+;; checks.  They are called from C, where nothing could handle one.
+;;
+;; `level-set` calls its function on the calling thread, one point at a time.
+;; `level-set-par`, `warp` and `set-properties` call theirs from manifold's
+;; oneTBB worker threads, several at once.  A function that only reads what
+;; it captured is fine there; one that writes to a captured `^mut` binding
+;; races with itself.  Measured 2026-12-15 under ThreadSanitizer, with pure
+;; and allocating closures: no race in Turmeric code.
+;;
+;; The functions are taken `^borrow`: manifold calls them during the call and
+;; keeps nothing, so a capturing closure is freed by its owner as usual.
+;; Without it a closure handed to inline C is assumed kept, and its captured
+;; environment leaked on every call (turmeric
+;; docs/reported/inline-c-cannot-vouch-for-captures-or-params.md).
+;;
+;; manifold's sign convention is the reverse of the usual one: the function
+;; is POSITIVE INSIDE the solid and negative outside.  A sphere of radius r
+;; is (- r (length p)).
+(defmodule manifold/sdf
+  (import manifold/types :refer [Solid Box3])
+  (export level-set level-set-par warp set-properties)
+  (defn __level-set [^borrow sdf : (fn [float float float] #fx{} float)
+                     x0 : float
+                     y0 : float
+                     z0 : float
+                     x1 : float
+                     y1 : float
+                     z1 : float
+                     edge-length : float
+                     level : float
+                     tolerance : float
+                     par : bool] : Solid
+    ```c
+    #include "manifold/turmanifold.h"
+  turmanifold_fn3 cl = TURMANIFOLD_FN3(sdf);
+  ManifoldBox *b = manifold_box(manifold_alloc_box(), x0, y0, z0, x1, y1, z1);
+  ManifoldManifold *r =
+      par ? manifold_level_set(manifold_alloc_manifold(), turmanifold_sdf_call, b, edge_length,
+                               level, tolerance, &cl)
+          : manifold_level_set_seq(manifold_alloc_manifold(), turmanifold_sdf_call, b,
+                                   edge_length, level, tolerance, &cl);
+  TURMANIFOLD_JOINED(&cl);
+  manifold_delete_box(b);
+  return (intptr_t)r;
+  ```)
+  ;;; level-set -- the solid where a function is positive.
+  ;;;
+  ;;; Samples the function on a grid over `bounds` and builds a closed mesh
+  ;;; of the surface where it equals `level` (marching tetrahedra).  The
+  ;;; function need not be a true distance, or even continuous; a true
+  ;;; distance gives the best vertices.  It is called on the calling thread;
+  ;;; `level-set-par` spreads the calls over manifold's worker threads.
+  ;;;
+  ;;; Parameters:
+  ;;;   sdf         -- (fn [x y z] value): POSITIVE INSIDE, negative outside
+  ;;;   bounds      -- the box to sample; the surface should lie within it
+  ;;;   edge-length -- the grid spacing, roughly the longest triangle edge;
+  ;;;                  halving it costs eight times the calls
+  ;;;   level       -- the value the surface is drawn at, usually 0.0; a
+  ;;;                  positive level insets it, a negative one outsets
+  ;;;   tolerance   -- a vertex is moved to within this of the true surface,
+  ;;;                  at the cost of more calls; -1.0 interpolates between
+  ;;;                  the two nearest grid points instead
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Example:
+  ;;;   ;; a sphere of radius 1.5
+  ;;;   (level-set (fn [x : float y : float z : float] : float
+  ;;;                (- 1.5 (sqrt (+ (* x x) (+ (* y y) (* z z))))))
+  ;;;              (Box3 -2.0 -2.0 -2.0 2.0 2.0 2.0)
+  ;;;              0.05 0.0 -1.0)
+  ;;;
+  ;;; Since: M5
+  (defn level-set [^borrow sdf : (fn [float float float] #fx{} float)
+                   bounds : Box3
+                   edge-length : float
+                   level : float
+                   tolerance : float] : Solid
+    (__level-set sdf
+      (.min-x bounds)
+      (.min-y bounds)
+      (.min-z bounds)
+      (.max-x bounds)
+      (.max-y bounds)
+      (.max-z bounds)
+      edge-length
+      level
+      tolerance
+      false))
+  ;;; level-set-par -- `level-set`, with the function called from manifold's
+  ;;; worker threads, several at once.
+  ;;;
+  ;;; Worth it when each call is expensive or the grid is fine.  The function
+  ;;; must be safe to call concurrently: reading what it captured is, writing
+  ;;; to a captured `^mut` binding is not.
+  ;;;
+  ;;; Parameters:
+  ;;;   as `level-set`
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid, the same as `level-set` gives.
+  ;;;
+  ;;; Since: M5
+  (defn level-set-par [^borrow sdf : (fn [float float float] #fx{} float)
+                       bounds : Box3
+                       edge-length : float
+                       level : float
+                       tolerance : float] : Solid
+    (__level-set sdf
+      (.min-x bounds)
+      (.min-y bounds)
+      (.min-z bounds)
+      (.max-x bounds)
+      (.max-y bounds)
+      (.max-z bounds)
+      edge-length
+      level
+      tolerance
+      true))
+  ;;; warp -- move every vertex of a solid by a function.
+  ;;;
+  ;;; Each new coordinate is its own function of the old position, so a warp
+  ;;; that moves only z passes the other two through.  The topology is kept;
+  ;;; a warp that folds the surface through itself leaves an invalid solid,
+  ;;; which `solid-check` reports.  Refine first for a smooth bend: only the
+  ;;; vertices move.  The functions run on manifold's worker threads, several
+  ;;; at once.
+  ;;;
+  ;;; Parameters:
+  ;;;   s          -- the solid; consumed
+  ;;;   fx, fy, fz -- (fn [x y z] new-x), new-y and new-z
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid.
+  ;;;
+  ;;; Example:
+  ;;;   ;; taper a column: shrink x and y as z rises
+  ;;;   (warp (refine (cube 1.5 1.5 4.5 false) 4)
+  ;;;         (fn [x : float y : float z : float] : float (* x (- 1.0 (* 0.1 z))))
+  ;;;         (fn [x : float y : float z : float] : float (* y (- 1.0 (* 0.1 z))))
+  ;;;         (fn [x : float y : float z : float] : float z))
+  ;;;
+  ;;; Since: M5
+  (defn warp [s : Solid
+              ^borrow fx : (fn [float float float] #fx{} float)
+              ^borrow fy : (fn [float float float] #fx{} float)
+              ^borrow fz : (fn [float float float] #fx{} float)] : Solid
+    ```c
+    #include "manifold/turmanifold.h"
+  turmanifold_warp3 w = { TURMANIFOLD_FN3(fx), TURMANIFOLD_FN3(fy), TURMANIFOLD_FN3(fz) };
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_warp(manifold_alloc_manifold(), p, turmanifold_warp_call, &w);
+  TURMANIFOLD_JOINED(&w.x);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```)
+  ;;; set-properties -- replace every vertex's properties with values
+  ;;; computed from its position.
+  ;;;
+  ;;; Properties are what `solid->mesh` hands out after the position: a
+  ;;; colour, texture coordinates, anything a renderer reads per vertex.
+  ;;; Booleans carry them through, interpolating along new edges.  The
+  ;;; function runs on manifold's worker threads, several at once.
+  ;;;
+  ;;; Parameters:
+  ;;;   s      -- the solid; consumed
+  ;;;   n-prop -- how many properties each vertex gets
+  ;;;   f      -- (fn [i x y z] value): property i, from 0 to n-prop - 1, of
+  ;;;             the vertex at x y z
+  ;;;
+  ;;; Returns:
+  ;;;   A fresh Solid with n-prop properties a vertex.
+  ;;;
+  ;;; Example:
+  ;;;   ;; colour by height: red, green, blue from z
+  ;;;   (set-properties c 3
+  ;;;     (fn [i : int x : float y : float z : float] : float
+  ;;;       (if (= i 0) (/ (+ z 1.0) 2.0) 0.25)))
+  ;;;
+  ;;; Since: M5
+  (defn set-properties [s : Solid
+                        n-prop : int
+                        ^borrow f : (fn [int float float float] #fx{} float)] : Solid
+    ```c
+    #include "manifold/turmanifold.h"
+  turmanifold_fn4 cl = TURMANIFOLD_FN4(f, n_prop);
+  ManifoldManifold *p = (ManifoldManifold *)(intptr_t)s;
+  ManifoldManifold *r = manifold_set_properties(manifold_alloc_manifold(), p, (int)n_prop,
+                                                turmanifold_props_call, &cl);
+  TURMANIFOLD_JOINED(&cl);
+  manifold_delete_manifold(p);
+  return (intptr_t)r;
+  ```))

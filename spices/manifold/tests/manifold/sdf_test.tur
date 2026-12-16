@@ -1,0 +1,226 @@
+;; tests/manifold/sdf_test.tur -- level sets, warps, per-vertex properties
+;; and execution contexts.
+;;
+;; manifold's level-set function is positive inside: a sphere of radius r is
+;; (- r (length p)).  (4/3) pi 1.5^3 = 14.137.
+(defmodule manifold/tests/sdf
+  (import test/suite :refer [describe it])
+  (import test/assert :refer [assert-eq assert-true assert-false])
+  (import test/runner :refer [run-all-status])
+  (import manifold/types :refer [Solid Box3])
+  (import manifold/solid
+    :refer
+    [cube
+     union
+     translate
+     sphere
+     refine
+     solid-free
+     with-solid
+     volume
+     num-prop
+     solid-ok?
+     solid-check])
+  (import manifold/error :refer [error-name])
+  (import manifold/mesh
+    :refer
+    [solid->mesh mesh-props mesh-num-prop mesh-num-vert with-mesh mesh-free])
+  (import manifold/sdf :refer [level-set level-set-par warp set-properties])
+  (import manifold/context
+    :refer
+    [context-new
+     context-cancel!
+     context-cancelled?
+     context-progress
+     context-free
+     with-context])
+  (load "stdlib/math.tur")
+  (load "stdlib/numvec.tur")
+  (defn near? [a : float b : float tol : float] : bool
+    (and (> a (- b tol)) (< a (+ b tol))))
+  (defn cstr-eq? [a : cstr b : cstr] : bool
+    ```c
+    #include <string.h>
+  return strcmp((const char *)(intptr_t)a, (const char *)(intptr_t)b) == 0;
+  ```)
+  (defn cube-bounds [h : float] : Box3
+    (Box3 (- 0.0 h) (- 0.0 h) (- 0.0 h) h h h))
+  (defn __all-tests [] : void
+    (describe "manifold/sdf level sets"
+      (it "a sphere's distance function gives a sphere"
+        (with-solid [s
+                     (level-set (fn [x : float y : float z : float] : float
+                                  (- 1.5 (sqrt (+ (* x x) (+ (* y y) (* z z))))))
+                       (cube-bounds 2.0)
+                       0.05
+                       0.0
+                       -1.0)]
+          (and (assert-true (solid-ok? s))
+            (assert-true (near? (volume s) 14.137 0.02)))))
+      (it "the function may capture what it needs"
+        (let [r 1.25]
+          (with-solid [s
+                       (level-set (fn [x : float y : float z : float] : float
+                                    (- r (sqrt (+ (* x x) (+ (* y y) (* z z))))))
+                         (cube-bounds 2.0)
+                         0.05
+                         0.0
+                         -1.0)]
+            (assert-true (near? (volume s) 8.181 0.02)))))
+      (it "a positive level insets the surface"
+        (with-solid [s
+                     (level-set (fn [x : float y : float z : float] : float
+                                  (- 1.5 (sqrt (+ (* x x) (+ (* y y) (* z z))))))
+                       (cube-bounds 2.0)
+                       0.05
+                       0.25
+                       -1.0)]
+          (assert-true (near? (volume s) 8.181 0.02))))
+      (it "the parallel level set gives the same solid"
+        (let [r   1.5
+              seq (with-solid [s
+                               (level-set (fn [x : float y : float z : float] : float
+                                            (- r
+                                              (sqrt (+ (* x x)
+                                                      (+ (* y y) (* z z))))))
+                                 (cube-bounds 2.0)
+                                 0.05
+                                 0.0
+                                 -1.0)]
+                    (volume s))]
+          (with-solid [p
+                       (level-set-par (fn [x : float y : float z : float] : float
+                                        (- r
+                                          (sqrt (+ (* x x) (+ (* y y) (* z z))))))
+                         (cube-bounds 2.0)
+                         0.05
+                         0.0
+                         -1.0)]
+            (assert-true (near? (volume p) seq 1e-09)))))
+      (it "a function that allocates is safe on the worker threads"
+        (with-solid [p
+                     (level-set-par (fn [x : float y : float z : float] : float
+                                      (let [v (vec-new)]
+                                        (vec-push! v (* x x))
+                                        (vec-push! v (* y y))
+                                        (vec-push! v (* z z))
+                                        (let [d (- 1.5
+                                                  (sqrt (+ (vec-get v 0)
+                                                          (+ (vec-get v 1)
+                                                            (vec-get v 2)))))]
+                                          (vec-free v)
+                                          d)))
+                       (cube-bounds 2.0)
+                       0.05
+                       0.0
+                       -1.0)]
+          (assert-true (near? (volume p) 14.137 0.02))))
+      (it "a positive tolerance pulls vertices onto the surface"
+        (with-solid [s
+                     (level-set (fn [x : float y : float z : float] : float
+                                  (- 1.5 (sqrt (+ (* x x) (+ (* y y) (* z z))))))
+                       (cube-bounds 2.0)
+                       0.1
+                       0.0
+                       0.001)]
+          (assert-true (near? (volume s) 14.137 0.05)))))
+    (describe "manifold/sdf warp"
+      (it "the identity warp changes nothing"
+        (with-solid [s
+                     (warp (cube 1.5 2.5 0.5 true)
+                       (fn [x : float y : float z : float] : float x)
+                       (fn [x : float y : float z : float] : float y)
+                       (fn [x : float y : float z : float] : float z))]
+          (assert-true (near? (volume s) 1.875 1e-09))))
+      (it "stretching z by 2.5 multiplies the volume by 2.5"
+        (with-solid [s
+                     (warp (cube 1.5 1.5 1.5 true)
+                       (fn [x : float y : float z : float] : float x)
+                       (fn [x : float y : float z : float] : float y)
+                       (fn [x : float y : float z : float] : float (* 2.5 z)))]
+          (assert-true (near? (volume s) 8.4375 1e-09))))
+      (it "a taper on a refined column shrinks it as it rises"
+        ;; x and y scale by (1 - 0.1 z) on a 1.5 x 1.5 x 4.5 column: the
+        ;; volume is 2.25 * integral of (1 - 0.1 z)^2 dz over 0..4.5
+        ;; = 2.25 * (1 - 0.55^3) / 0.3 = 6.252
+        (let [k 0.1]
+          (with-solid [s
+                       (warp (refine (cube 1.5 1.5 4.5 false) 8)
+                         (fn [x : float y : float z : float] : float
+                           (* x (- 1.0 (* k z))))
+                         (fn [x : float y : float z : float] : float
+                           (* y (- 1.0 (* k z))))
+                         (fn [x : float y : float z : float] : float z))]
+            (and (assert-true (solid-ok? s))
+              (assert-true (near? (volume s) 6.252 0.02)))))))
+    (describe "manifold/sdf set-properties"
+      (it "every vertex gets the properties computed from its position"
+        ;; property 0 is x, property 1 is z + 0.25
+        (with-solid [s
+                     (set-properties (cube 1.5 1.5 1.5 true)
+                       2
+                       (fn [i : int x : float y : float z : float] : float
+                         (if (= i 0) x (+ z 0.25))))]
+          (with-mesh [m (solid->mesh s)]
+            (let [p       (mesh-props m)
+                  ^mut k  0
+                  ^mut ok true]
+              (while (< k (mesh-num-vert m))
+                (let [b (* k 5)]
+                  (when (not (near? (as float (f32vec-ref p (+ b 3)))
+                               (as float (f32vec-ref p b))
+                               1e-06))
+                    (set! ok false))
+                  (when (not (near? (as float (f32vec-ref p (+ b 4)))
+                               (+ (as float (f32vec-ref p (+ b 2))) 0.25)
+                               1e-06))
+                    (set! ok false)))
+                (set! k (+ k 1)))
+              (and (assert-eq 2 (num-prop s))
+                (and (assert-eq 5 (mesh-num-prop m)) (assert-true ok))))))))
+    (describe "manifold/context"
+      (it "a cancelled context stops the evaluation, and solid-check says so"
+        (let [c (context-new)]
+          (context-cancel! c)
+          (let [r  (solid-check (with-context (union (sphere 1.5 64)
+                                                (translate (sphere 1.5 64)
+                                                  1.25
+                                                  0.0
+                                                  0.0))
+                                  c))
+                ok (match r
+                     (Ok s)
+                     (do (solid-free s) (assert-true false))
+                     (Err e)
+                     (assert-true (cstr-eq? ":cancelled" (error-name e))))
+                k  (assert-true (context-cancelled? c))]
+            (context-free c)
+            (and ok k))))
+      (it "an uncancelled context lets the evaluation finish"
+        (let [c (context-new)]
+          (let [r  (solid-check (with-context (union (sphere 1.5 64)
+                                                (translate (sphere 1.5 64)
+                                                  1.25
+                                                  0.0
+                                                  0.0))
+                                  c))
+                ok (match r
+                     (Ok s)
+                     (let [v (assert-true (> (volume s) 14.0))]
+                       (solid-free s)
+                       v)
+                     (Err e)
+                     (assert-true false))
+                k  (assert-false (context-cancelled? c))]
+            (context-free c)
+            (and ok k))))
+      (it "the context may be freed before the solid it watches"
+        (let [c (context-new)
+              s (with-context (sphere 1.5 64) c)]
+          (context-free c)
+          (match (solid-check s)
+            (Ok t)
+            (let [v (assert-true (solid-ok? t))] (solid-free t) v)
+            (Err e)
+            (assert-true false))))))
+  (defn main [] : int (__all-tests) (run-all-status)))
