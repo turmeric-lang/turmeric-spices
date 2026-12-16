@@ -1,0 +1,246 @@
+;; tests/manifold/mesh_test.tur -- Mesh: out of a solid, into a solid, and
+;; across the numvec array boundary.
+;;
+;; The hand-built meshes are a tetrahedron with three edges of 1.5 along the
+;; axes (volume 1.5^3 / 6 = 0.5625), listed counter-clockwise from outside.
+(defmodule manifold/tests/mesh
+  (import test/suite :refer [describe it])
+  (import test/assert :refer [assert-eq assert-true])
+  (import test/runner :refer [run-all-status])
+  (import manifold/types :refer [Solid Mesh])
+  (import manifold/solid
+    :refer
+    [cube cylinder difference solid-free with-solid volume genus num-tri])
+  (import manifold/error
+    :refer
+    [SolidError
+     MeshIoError
+     MeshInvalid
+     Malformed
+     NotManifold
+     MissingPositionProperties
+     PropertiesWrongLength
+     VertexIndexOutOfBounds
+     error-name])
+  (import manifold/mesh
+    :refer
+    [solid->mesh
+     mesh->solid
+     mesh-of-arrays
+     mesh-merge
+     mesh-copy
+     mesh-free
+     with-mesh
+     mesh-num-vert
+     mesh-num-tri
+     mesh-num-prop
+     mesh-props
+     mesh-tris])
+  (load "stdlib/numvec.tur")
+  (defn near? [a : float b : float tol : float] : bool
+    (and (> a (- b tol)) (< a (+ b tol))))
+  (defn cstr-eq? [a : cstr b : cstr] : bool
+    ```c
+    #include <string.h>
+  return strcmp((const char *)(intptr_t)a, (const char *)(intptr_t)b) == 0;
+  ```)
+  (defn f [x : float] : float32 (as float32 x))
+  (defn i [x : int] : int32 (as int32 x))
+  ;; The tetrahedron's corners: the origin and 1.5 along each axis.
+  (defn tetra-props [] : F32Vec
+    (f32vec-of (f 0.0)
+      (f 0.0)
+      (f 0.0)
+      (f 1.5)
+      (f 0.0)
+      (f 0.0)
+      (f 0.0)
+      (f 1.5)
+      (f 0.0)
+      (f 0.0)
+      (f 0.0)
+      (f 1.5)))
+  (defn tetra-tris [] : I32Vec
+    (i32vec-of (i 0)
+      (i 2)
+      (i 1)
+      (i 0)
+      (i 1)
+      (i 3)
+      (i 0)
+      (i 3)
+      (i 2)
+      (i 1)
+      (i 2)
+      (i 3)))
+  ;; The same tetrahedron as STL stores it: twelve vertices, none shared.
+  (defn soup-props [] : F32Vec
+    (let [p      (tetra-props)
+          t      (tetra-tris)
+          out    (f32vec-new 36 (f 0.0))
+          ^mut k 0]
+      (while (< k 12)
+        (let [v      (as int (i32vec-ref t k))
+              ^mut c 0]
+          (while (< c 3)
+            (f32vec-set! out (+ (* 3 k) c) (f32vec-ref p (+ (* 3 v) c)))
+            (set! c (+ c 1))))
+        (set! k (+ k 1)))
+      out))
+  (defn soup-tris [] : I32Vec
+    (let [t      (i32vec-new 12 (i 0))
+          ^mut k 0]
+      (while (< k 12) (i32vec-set! t k (i k)) (set! k (+ k 1)))
+      t))
+  ;; What mesh-of-arrays + mesh->solid make of a pair of arrays: the volume,
+  ;; or -1.0 with the error's name printed.
+  (defn arrays-volume [^borrow p : F32Vec n-prop : int ^borrow t : I32Vec] : float
+    (match (mesh-of-arrays p n-prop t)
+      (Ok m)
+      (match (mesh->solid m)
+        (Ok s)
+        (let [v (volume s)] (solid-free s) v)
+        (Err e)
+        (do (println (error-name e)) -1.0))
+      (Err e)
+      -2.0))
+  (defn arrays-error [^borrow p : F32Vec n-prop : int ^borrow t : I32Vec] : (Option MeshIoError)
+    (match (mesh-of-arrays p n-prop t)
+      (Ok m)
+      (do (mesh-free m) (None))
+      (Err e)
+      (Some e)))
+  (defn is-invalid? [o : (Option MeshIoError) want : SolidError] : bool
+    (match o
+      (Some e)
+      (match e
+        (MeshInvalid s)
+        (cstr-eq? (error-name s) (error-name want))
+        (Malformed what pos)
+        false
+        (CannotOpen n)
+        false)
+      (None)
+      false))
+  (defn __all-tests [] : void
+    (describe "manifold/mesh out of a solid"
+      (it "a cube's mesh has 8 vertices, 12 triangles and 3 floats a vertex"
+        (with-solid [c (cube 1.5 1.5 1.5 true)]
+          (with-mesh [m (solid->mesh c)]
+            (and (assert-eq 8 (mesh-num-vert m))
+              (and (assert-eq 12 (mesh-num-tri m))
+                (assert-eq 3 (mesh-num-prop m)))))))
+      (it "the copied arrays have the sizes the counts say"
+        (with-solid [c (cube 1.5 2.5 0.5 false)]
+          (with-mesh [m (solid->mesh c)]
+            (let [p (mesh-props m)
+                  t (mesh-tris m)]
+              (and (assert-eq 24 (f32vec-len p)) (assert-eq 36 (i32vec-len t)))))))
+      (it "the positions span the cube's corners"
+        (with-solid [c (cube 1.5 2.5 0.5 false)]
+          (with-mesh [m (solid->mesh c)]
+            (let [p (mesh-props m)]
+              (assert-true (near? (as float (f32vec-max p)) 2.5 1e-06))))))
+      (it "every triangle index names a vertex"
+        (with-solid [c (cylinder 1.5 0.75 0.75 24 true)]
+          (with-mesh [m (solid->mesh c)]
+            (let [t (mesh-tris m)]
+              (and (assert-true (>= (as int (i32vec-min t)) 0))
+                (assert-true (< (as int (i32vec-max t)) (mesh-num-vert m)))))))))
+    (describe "manifold/mesh back into a solid"
+      (it "a solid's own mesh comes back with the same volume and genus"
+        (let [d (difference (cube 2.5 2.5 2.5 true)
+                  (cylinder 4.5 0.75 0.75 48 true))
+              v (volume d)
+              g (genus d)
+              m (solid->mesh d)]
+          (solid-free d)
+          (match (mesh->solid m)
+            (Ok s)
+            (let [a (assert-true (near? (volume s) v 1e-06))
+                  b (assert-eq g (genus s))]
+              (solid-free s)
+              (and a b))
+            (Err e)
+            (assert-true false))))
+      (it "mesh-copy is independent of the original"
+        (with-solid [c (cube 1.5 1.5 1.5 true)]
+          (let [m (solid->mesh c)
+                n (mesh-copy m)]
+            (mesh-free m)
+            (match (mesh->solid n)
+              (Ok s)
+              (let [r (assert-true (near? (volume s) 3.375 1e-06))]
+                (solid-free s)
+                r)
+              (Err e)
+              (assert-true false)))))
+      (it "a tetrahedron built from arrays has volume 1.5^3 / 6"
+        (let [p (tetra-props)
+              t (tetra-tris)]
+          (assert-true (near? (arrays-volume p 3 t) 0.5625 1e-06))))
+      (it "an open mesh is not a manifold"
+        (let [p (tetra-props)
+              t (i32vec-of (i 0)
+                  (i 2)
+                  (i 1)
+                  (i 0)
+                  (i 1)
+                  (i 3)
+                  (i 0)
+                  (i 3)
+                  (i 2))]
+          (match (mesh-of-arrays p 3 t)
+            (Ok m)
+            (match (mesh->solid m)
+              (Ok s)
+              (do (solid-free s) (assert-true false))
+              (Err e)
+              (assert-true (cstr-eq? (error-name e) ":not-manifold")))
+            (Err e)
+            (assert-true false))))
+      (it "STL-style unshared vertices need mesh-merge to close up"
+        (let [p (soup-props)
+              t (soup-tris)]
+          (match (mesh-of-arrays p 3 t)
+            (Ok m)
+            (match (mesh->solid (mesh-merge m))
+              (Ok s)
+              (let [r (assert-true (near? (volume s) 0.5625 1e-06))]
+                (solid-free s)
+                r)
+              (Err e)
+              (assert-true false))
+            (Err e)
+            (assert-true false)))))
+    (describe "manifold/mesh array checks"
+      (it "fewer than 3 floats a vertex is MissingPositionProperties"
+        (let [p (tetra-props)
+              t (tetra-tris)]
+          (assert-true (is-invalid? (arrays-error p 2 t)
+                         (MissingPositionProperties)))))
+      (it "a property array that is not whole vertices is PropertiesWrongLength"
+        (let [p (f32vec-new 13 (f 0.25))
+              t (tetra-tris)]
+          (assert-true (is-invalid? (arrays-error p 3 t)
+                         (PropertiesWrongLength)))))
+      (it "an index past the last vertex is VertexIndexOutOfBounds"
+        (let [p (tetra-props)
+              t (i32vec-of (i 0) (i 2) (i 7))]
+          (assert-true (is-invalid? (arrays-error p 3 t)
+                         (VertexIndexOutOfBounds)))))
+      (it "an index array that is not whole triangles is Malformed, with its length"
+        (let [p (tetra-props)
+              t (i32vec-of (i 0) (i 2) (i 1) (i 3))]
+          (match (arrays-error p 3 t)
+            (Some e)
+            (match e
+              (Malformed what pos)
+              (assert-eq 4 pos)
+              (MeshInvalid s)
+              (assert-true false)
+              (CannotOpen n)
+              (assert-true false))
+            (None)
+            (assert-true false))))))
+  (defn main [] : int (__all-tests) (run-all-status)))

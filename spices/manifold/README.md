@@ -4,9 +4,9 @@ Solid modeling for Turmeric: constructive solid geometry on meshes that are
 guaranteed to stay manifold (watertight, no self-intersections), wrapping
 [Manifold](https://github.com/elalish/manifold) through its C API.
 
-> **Status: 0.2.0, pre-1.0.** Primitives, booleans, transforms, hulls,
-> queries, batch operations and typed errors. Cross-sections, mesh
-> import/export, level sets and a raylib viewer are not here yet. Built and
+> **Status: 0.3.0, pre-1.0.** Primitives, booleans, transforms, hulls,
+> queries, batch operations, typed errors, meshes, and STL and OBJ files.
+> Cross-sections, level sets and a raylib viewer are not here yet. Built and
 > tested on Linux x86-64 and macOS arm64.
 
 ## Install
@@ -78,6 +78,7 @@ the compiler checks that every solid you bind is consumed exactly once.
 | Queries | `volume` `surface-area` `genus` `num-vert` `num-edge` `num-tri` `empty?` `solid-status` `solid-ok?` | borrowed |
 | Copy | `solid-copy` | borrowed; returns a second handle |
 | Check | `solid-check` | consumed; handed back in `Ok`, or freed and the error returned |
+| To a mesh, to a file | `solid->mesh` `write-stl` `write-obj` | borrowed |
 | Release | `solid-free` | consumed |
 
 Operations consume their operands so that an expression can nest: in
@@ -228,6 +229,55 @@ On the `Err` path `solid-check` has already freed the empty solid, so each
 path leaves exactly one thing to consume. Both functions force Manifold's lazy
 evaluation (see "Threading"), so they are where a long chain of booleans
 spends its time. `SolidError` and `error-name` live in `manifold/error`.
+
+## Meshes and files
+
+`manifold/io` reads and writes STL and OBJ files:
+
+```turmeric
+(with-solid [plate (difference (cube 4.5 2.5 0.5 true)
+                               (cylinder 1.5 0.75 0.75 48 true))]
+  (match (write-stl plate "plate.stl")
+    (Ok n)  n
+    (Err e) (do (println (mesh-io-error-message e))
+                0)))
+```
+
+```sweet-exp
+with-solid [plate difference(cube(4.5 2.5 0.5 true)
+                             cylinder(1.5 0.75 0.75 48 true))]
+  (match write-stl(plate "plate.stl")
+    (Ok n)  n
+    (Err e) (do println(mesh-io-error-message(e))
+                0))
+```
+
+| Function | Does |
+|---|---|
+| `read-stl` | binary or ASCII STL; coinciding vertices are merged, so a closed part reads as a solid |
+| `write-stl` | binary STL, each triangle with the unit normal of its plane |
+| `read-obj` `write-obj` | OBJ through manifold's own reader and writer |
+
+A reader returns `(Result Solid MeshIoError)`: `(CannotOpen errno)` when the
+file cannot be opened, `(Malformed what pos)` when it is not the format (`pos`
+is the line of a text file, the size of a binary one), and
+`(MeshInvalid e)` when it is but its triangles do not close up into a solid.
+`mesh-io-error-message` gives any of them as a line of text. A writer returns
+the number of triangles written.
+
+manifold's OBJ reader is meant for the files `write-obj` writes. It reads only
+triangular faces with absolute indices; a quad or a relative index is skipped
+without a word, which usually leaves the mesh open and the read fails as
+`(MeshInvalid (NotManifold))`.
+
+`manifold/mesh` is the layer underneath, for a renderer or a format of your
+own. A `Mesh` is linear like a `Solid`: `solid->mesh` borrows a solid and
+returns one, `mesh->solid` consumes one and returns
+`(Result Solid SolidError)`. `mesh-props` and `mesh-tris` copy the vertex
+properties and triangle indices out into stdlib's `F32Vec` and `I32Vec`
+(`(load "stdlib/numvec.tur")`), and `mesh-of-arrays` copies them back in.
+`mesh-merge` joins vertices that coincide, which a mesh from a format that
+repeats them needs before `mesh->solid`.
 
 ## Threading
 

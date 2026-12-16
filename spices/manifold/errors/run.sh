@@ -117,6 +117,12 @@ expect_reject manifold-solid-in-vec-literal.tur TUR-E0110 \
 expect_reject manifold-solid-in-option-dropped.tur TUR-E0100 \
   'linear value '\''maybe'\'' dropped without being consumed' \
   'an Option holding a Solid must be taken apart, not dropped'
+expect_reject manifold-mesh-leak.tur TUR-E0100 \
+  'linear value '\''m'\'' dropped without being consumed' \
+  'a Mesh that is made and only queried is a leak'
+expect_reject manifold-mesh-used-after-consumed.tur TUR-E0101 \
+  'linear value '\''m'\'' used after being consumed' \
+  'a Mesh is gone once mesh->solid has taken it'
 
 echo "1..$n"
 if [ "$fail" -ne 0 ]; then
