@@ -1,0 +1,81 @@
+;; bench/bench.tur -- a fixed set of timings, so that a Manifold bump or a
+;; change to the wrapper that slows the common paths shows up.
+;;
+;;   tur run bench/bench.tur
+;;
+;; Each line is a case and its wall-clock milliseconds, evaluation included
+;; (every case ends in a query, since manifold is lazy).  Compare runs on one
+;; machine; the numbers mean nothing across machines.
+(defmodule bench/bench
+  (import manifold/types :refer [Solid Box3])
+  (import manifold/solid
+    :refer
+    [cube sphere union intersection translate solid-free volume num-tri])
+  (import manifold/batch :refer [solid-vec-new solid-vec-push! union-all])
+  (import manifold/sdf :refer [level-set-par])
+  (load "stdlib/math.tur")
+  (defn now-ms [] : float
+    ```c
+    #include <time.h>
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+  ```)
+  (defn report [name : cstr t0 : float] : void
+    ```c
+    #include <stdio.h>
+  #include <time.h>
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  double now = (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+  printf("%-44s %8.1f ms\n", (const char *)(intptr_t)name, now - t0);
+  ```)
+  ;; Two 32768-triangle spheres, overlapping: union and intersection.
+  (defn spheres [] : float
+    (let [a (sphere 1.5 256)
+          b (translate (sphere 1.5 256) 1.25 0.0 0.0)
+          u (union a b)
+          v (volume u)]
+      (solid-free u)
+      v))
+  ;; 100 small cubes on a grid, overlapping their neighbours, by union-all.
+  (defn grid [] : float
+    (let [parts  (solid-vec-new)
+          ^mut i 0]
+      (while (< i 100)
+        (solid-vec-push! parts
+          (translate (cube 1.5 1.5 1.5 false)
+            (* 1.25 (as float (- i (* 10 (/ i 10)))))
+            (* 1.25 (as float (/ i 10)))
+            0.0))
+        (set! i (+ i 1)))
+      (let [u (union-all parts)
+            v (volume u)]
+        (solid-free u)
+        v)))
+  ;; A gyroid sheet in a 5.2 box at grid spacing 0.06.
+  (defn gyroid [] : float
+    (let [g (level-set-par (fn [x : float y : float z : float] : float
+                             (let [s 2.0
+                                   w (+ (* (sin (* s x)) (cos (* s y)))
+                                       (+ (* (sin (* s y)) (cos (* s z)))
+                                         (* (sin (* s z)) (cos (* s x)))))]
+                               (- 0.35 (if (< w 0.0) (- 0.0 w) w))))
+              (Box3 -2.6 -2.6 -2.6 2.6 2.6 2.6)
+              0.06
+              0.0
+              (None))
+          n (num-tri g)]
+      (solid-free g)
+      (as float n)))
+  (defn main [] : int
+    (let [t0 (now-ms)
+          a  (spheres)]
+      (report "union of two 32768-triangle spheres" t0))
+    (let [t1 (now-ms)
+          b  (grid)]
+      (report "union-all of 100 cubes" t1))
+    (let [t2 (now-ms)
+          c  (gyroid)]
+      (report "gyroid level set, grid 0.06" t2))
+    0))

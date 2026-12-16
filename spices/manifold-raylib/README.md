@@ -3,7 +3,7 @@
 Draw [tur-manifold](../manifold/) solids with raylib: as a `Model` in your own
 render loop, in a viewer window, or into a PNG.
 
-> **Status: 0.1.0.** Built and tested on macOS arm64 and Linux x86-64 (the
+> **Status: 1.0.0.** Built and tested on macOS arm64 and Linux x86-64 (the
 > render test runs under xvfb there).
 
 A separate spice so that tur-manifold users do not fetch raylib and tur-raylib
@@ -74,6 +74,12 @@ must produce a value; bind with `let` and free by hand as above.
 `examples/` has three: `plate.tur` (2D, offset, extrude), `turned.tur`
 (revolve) and `gyroid.tur` (a parallel level set). Run one with
 `tur run examples/plate.tur`.
+
+## Licensing
+
+The Turmeric and C source in this spice is MIT. A program built with it links
+raylib 5.5 (zlib license) through tur-raylib, and Manifold, Clipper2 and
+oneTBB through tur-manifold, whose README lists their terms.
 
 ## See also
 

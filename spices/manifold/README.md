@@ -4,12 +4,14 @@ Solid modeling for Turmeric: constructive solid geometry on meshes that are
 guaranteed to stay manifold (watertight, no self-intersections), wrapping
 [Manifold](https://github.com/elalish/manifold) through its C API.
 
-> **Status: 0.6.0, pre-1.0.** Primitives, booleans, transforms, hulls,
-> splits, Minkowski sums, refinement and smoothing, queries and ray casts,
-> batch operations, typed errors, meshes, STL and OBJ files, 2D
-> cross-sections with extrude, revolve, slice and project, level sets, warps,
-> per-vertex properties, and progress and cancellation. A raylib viewer is not
-> here yet. Built and tested on Linux x86-64 and macOS arm64.
+> **Status: 1.0.0.** Primitives, booleans, transforms, hulls, splits,
+> Minkowski sums, refinement and smoothing, queries and ray casts, batch
+> operations, typed errors, meshes, STL and OBJ files, 2D cross-sections with
+> extrude, revolve, slice and project, level sets, warps, per-vertex
+> properties, and progress and cancellation. Built and tested on Linux x86-64
+> and macOS arm64; Windows and Linux arm64 are untested. To see a solid, use
+> [tur-manifold-raylib](../manifold-raylib/). The
+> [guide](../../docs/guides/manifold-guide.md) walks a part end to end.
 
 ## Install
 
@@ -29,6 +31,12 @@ build takes about 3 minutes 45 seconds and leaves roughly 535 MB under
 `cmake/build/`. `tur fetch` compiles one file at a time unless told otherwise;
 `CMAKE_BUILD_PARALLEL_LEVEL=4 tur fetch` brings it to about 65 seconds on four
 cores.
+
+Most of that is oneTBB, the parallel backend (see "Threading"). Measured
+2026-12-15 on eight cores, a Release build of Manifold's C library took 19
+seconds and 117 MB with it and 10 seconds and 25 MB without. The spice keeps
+it: a large boolean then uses every core. A project cannot turn it off for a
+dependency today; `:cmake-deps` options belong to the spice that declares them.
 
 It needs a `tur` newer than v0.73.0, which today means one built from
 turmeric `main`. v0.73.0 and earlier do not put the C++ runtime or oneTBB on
@@ -274,18 +282,19 @@ manifold: change them before building, not while another thread builds.
 Most parts are easiest to draw in 2D and then extrude or revolve.
 `manifold/cross-section` has the 2D counterpart of a `Solid`, a linear
 `CrossSection`, owned the same way: operations consume, queries borrow,
-`section-free` or `with-section` releases. Its booleans and transforms share
-their names with the 3D ones, so import it under an alias, and refer
+`section-free` or `with-section` releases. Where a 2D operation has a 3D twin
+it carries a `section-` prefix (`section-union`, `section-translate`), so the
+two modules can be imported together. An alias such as `cs` reads well; refer
 `with-section` by name, since a macro is not reached through an alias:
 
 ```turmeric
 (import manifold/cross-section :as cs :refer [with-section])
 (import manifold/extrude :refer [extrude-linear revolve])
 
-(let [plate (extrude-linear (cs/difference (cs/square 4.5 2.5 true)
+(let [plate (extrude-linear (cs/section-difference (cs/square 4.5 2.5 true)
                                            (cs/circle 0.75 48))
                             0.5)
-      ring  (revolve (cs/translate (cs/circle 0.25 32) 1.5 0.0) 64 360.0)]
+      ring  (revolve (cs/section-translate (cs/circle 0.25 32) 1.5 0.0) 64 360.0)]
   (union plate ring))
 ```
 
@@ -293,19 +302,19 @@ their names with the 3D ones, so import it under an alias, and refer
 import manifold/cross-section :as cs :refer [with-section]
 import manifold/extrude :refer [extrude-linear revolve]
 
-let [plate extrude-linear(cs/difference(cs/square(4.5 2.5 true)
+let [plate extrude-linear(cs/section-difference(cs/square(4.5 2.5 true)
                                         cs/circle(0.75 48))
                           0.5)
-     ring  revolve(cs/translate(cs/circle(0.25 32) 1.5 0.0) 64 360.0)]
+     ring  revolve(cs/section-translate(cs/circle(0.25 32) 1.5 0.0) 64 360.0)]
   union(plate ring)
 ```
 
 | Kind | Functions |
 |---|---|
 | Constructors | `square` `circle` `polygon` `polygons` `empty-section` |
-| Operations (consume) | `union` `difference` `intersection` `hull` `translate` `rotate` `scale` `mirror` `simplify` `offset` |
-| Queries (borrow) | `area` `num-vert` `num-contour` `empty?` `bounds` `contour-points` `contour-counts` |
-| Lists | `section-vec-new` `section-vec-push!` `section-vec-get` `section-vec-len` `section-vec-free` `union-all` `hull-all` `decompose` |
+| Operations (consume) | `section-union` `section-difference` `section-intersection` `section-hull` `section-translate` `section-rotate` `section-scale` `section-mirror` `section-simplify` `offset` |
+| Queries (borrow) | `area` `section-num-vert` `num-contour` `section-empty?` `bounds` `contour-points` `contour-counts` |
+| Lists | `section-vec-new` `section-vec-push!` `section-vec-get` `section-vec-len` `section-vec-free` `section-union-all` `section-hull-all` `section-decompose` |
 | To and from 3D (`manifold/extrude`) | `extrude` `extrude-linear` `revolve` consume a section; `slice` `project` borrow a solid |
 
 Points go in and out as an `F64Vec` of x y pairs. `polygon` takes one
@@ -334,7 +343,7 @@ large twist more slices.
              (Box3 -2.0 -2.0 -2.0 2.0 2.0 2.0)
              0.05
              0.0
-             -1.0))
+             (None)))
 ```
 
 ```sweet-exp
@@ -347,14 +356,15 @@ let [r 1.5]
             Box3(-2.0 -2.0 -2.0 2.0 2.0 2.0)
             0.05
             0.0
-            -1.0
+            None()
 ```
 
 The function is **positive inside** the solid and negative outside -- the
 reverse of the usual signed-distance convention -- so a sphere of radius `r`
 is `r` minus the distance from the origin. The other arguments are the box to
 sample, the grid spacing (roughly the longest triangle edge), the level to
-draw the surface at, and a tolerance (-1.0 to interpolate).
+draw the surface at, and a tolerance: `(Some t)` to pull each vertex within
+`t` of the true surface, `(None)` to interpolate.
 
 | Function | Calls its function(s) |
 |---|---|
@@ -487,7 +497,18 @@ this spice, Apache-2.0 asks you to pass on a copy of that license, and the MIT,
 BSD and Sun notices ask to be preserved. This is a summary of what the files say,
 not legal advice.
 
+## Benchmarks
+
+`bench/bench.tur` times three fixed cases -- a union of two 32768-triangle
+spheres, a `union-all` of 100 overlapping cubes, and a gyroid level set --
+for comparing runs on one machine, e.g. before and after a Manifold bump:
+`tur run bench/bench.tur`. On an 8-core Apple Silicon Mac in December 2026
+they took about 40 ms, 10 ms and 230 ms.
+
 ## See also
+
+- [Guide](../../docs/guides/manifold-guide.md)
+- [tur-manifold-raylib](../manifold-raylib/), the viewer
 
 - [API reference](api/)
 - Source: <https://github.com/turmeric-lang/turmeric-spices/tree/main/spices/manifold>
