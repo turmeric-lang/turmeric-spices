@@ -2,121 +2,79 @@
 ;; notebook/tui -- focus navigation, per-cell execution, and notebook redraws.
 (defmodule notebook/tui
   (import notebook/format
-    :refer
-    [parse-file node-tag node-cell nodes->str nodes-update-cell nodes-free])
+    :refer [parse-file node-tag node-cell nodes->str nodes-update-cell
+            nodes-free])
   (import notebook/cell
-    :refer
-    [cell-make
-     cells-assign-ids
-     cell-id
-     cell-lang
-     cell-source
-     cell-attrs
-     cell-start-line
-     cell-end-line
-     cell-free
-     attrs-copy])
+    :refer [cell-make cells-assign-ids cell-id cell-lang cell-source cell-attrs
+            cell-start-line cell-end-line cell-free attrs-copy])
   (import notebook/session
-    :refer
-    [session-open-for
-     session-close
-     session-reset
-     cell-output-status
-     cell-output-elapsed-ms
-     cell-output-stdout
-     cell-output-value-repr
-     cell-output-error-msg
-     cell-output-free])
+    :refer [session-open-for session-close session-reset cell-output-status
+            cell-output-elapsed-ms cell-output-stdout cell-output-value-repr
+            cell-output-error-msg cell-output-free])
   (import notebook/eval :refer [eval-cell eval-all outputs-free])
   (import ansi/term :refer [term-enable-raw term-disable-raw term-read-key])
   (import ansi/style :refer [style-reset])
   (import notebook/keys
-    :refer
-    [default-keybindings load-keybindings action-dispatch keybindings-free])
+    :refer [default-keybindings load-keybindings action-dispatch
+            keybindings-free])
   (export tui-opts-free tui-opts-make default-tui-opts tui-run tui-run-nodes)
-  (defn __tui-nil-value []
-    #fx{Unsafe}
-    : int
+  (defn __tui-nil-value [] #fx{Unsafe} : int
     ```c
     return 0;
     ```)
-  (defn __tui-cons [value : int next : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-cons [value : int next : int] #fx{Unsafe} : int
     ```c
     struct { int64_t head; int64_t tail; } *cell = malloc(sizeof(*cell));
     cell->head = value;
     cell->tail = next;
     return (int64_t)(intptr_t)cell;
     ```)
-  (defn __tui-list-nil? [lst : int]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-list-nil? [lst : int] #fx{Unsafe} : bool
     ```c
     return lst == 0;
     ```)
-  (defn __tui-head [lst : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-head [lst : int] #fx{Unsafe} : int
     ```c
     struct { int64_t head; int64_t tail; } *cell = (void *)(intptr_t)lst;
     return cell ? cell->head : 0;
     ```)
-  (defn __tui-tail [lst : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-tail [lst : int] #fx{Unsafe} : int
     ```c
     struct { int64_t head; int64_t tail; } *cell = (void *)(intptr_t)lst;
     return cell ? cell->tail : 0;
     ```)
-  (defn __tui-ok [value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-ok [value : int] #fx{Unsafe} : int
     ```c
     return tur_box_ok(value);
     ```)
-  (defn __tui-err [value : cstr]
-    #fx{Unsafe}
-    : int
+  (defn __tui-err [value : cstr] #fx{Unsafe} : int
     ```c
     return tur_err_ptr(value ? strdup((const char *)(intptr_t)value) : strdup("error"));
     ```)
-  (defn __tui-result-ok? [result : int]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-result-ok? [result : int] #fx{Unsafe} : bool
     ```c
     return tur_is_ok(result);
     ```)
-  (defn __tui-result-ok-val [result : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-result-ok-val [result : int] #fx{Unsafe} : int
     ```c
     return result ? tur_ok_value(result) : 0;
     ```)
-  (defn __tui-result-err-val [result : int]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-result-err-val [result : int] #fx{Unsafe} : cstr
     ```c
     return (result && !tur_is_ok(result)) ? (const char *)(intptr_t)tur_err_value(result) : "";
     ```)
-  (defn __tui-cstr-empty? [s : cstr]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-cstr-empty? [s : cstr] #fx{Unsafe} : bool
     ```c
     const char *src = s ? (const char *)(intptr_t)s : "";
     return src[0] == '\0';
     ```)
-  (defn __tui-cstr-eq? [a : cstr b : cstr]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-cstr-eq? [a : cstr b : cstr] #fx{Unsafe} : bool
     ```c
     const char *sa = a ? (const char *)(intptr_t)a : "";
     const char *sb = b ? (const char *)(intptr_t)b : "";
     return strcmp(sa, sb) == 0;
     ```)
-  (defn __tui-str-concat [a : cstr b : cstr]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-str-concat [a : cstr b : cstr] #fx{Unsafe} : cstr
     ```c
     const char *sa = a ? (const char *)(intptr_t)a : "";
     const char *sb = b ? (const char *)(intptr_t)b : "";
@@ -128,9 +86,7 @@
     return out;
     ```)
   ;;; __tui-cstr-free -- release an owned string.  Safe on 0.
-  (defn __tui-cstr-free [s : cstr]
-    #fx{Unsafe}
-    : void
+  (defn __tui-cstr-free [s : cstr] #fx{Unsafe} : void
     ```c
     free((char *)(intptr_t)s);
     ```)
@@ -138,21 +94,18 @@
   ;;; messages are built out of a mix of literals, borrowed cell fields and
   ;;; freshly malloc'd pieces; making every operand owned is what lets
   ;;; __tui-concat-owned free as it goes.
-  (defn __tui-own [s : cstr]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-own [s : cstr] #fx{Unsafe} : cstr
     ```c
     return strdup(s ? (const char *)(intptr_t)s : "");
     ```)
   ;;; __tui-concat-owned -- concatenate two owned strings, releasing both.
-  (defn __tui-concat-owned [a : cstr b : cstr]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-concat-owned [a : cstr b : cstr] #fx{Unsafe} : cstr
     (let [out (__tui-str-concat a b)]
-      (do (__tui-cstr-free a) (__tui-cstr-free b) out)))
-  (defn __tui-cstr-drop-last [s : cstr]
-    #fx{Unsafe}
-    : cstr
+      (do
+        (__tui-cstr-free a)
+        (__tui-cstr-free b)
+        out)))
+  (defn __tui-cstr-drop-last [s : cstr] #fx{Unsafe} : cstr
     ```c
     const char *src = s ? (const char *)(intptr_t)s : "";
     size_t len = strlen(src);
@@ -162,9 +115,8 @@
     out[len - 1] = '\0';
     return out;
     ```)
-  (defn __tui-cstr-contains-ci? [haystack : cstr needle : cstr]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-cstr-contains-ci? [haystack : cstr
+                                 needle : cstr] #fx{Unsafe} : bool
     ```c
     /* __tur_include__: #include <ctype.h> */
     const char *hay = haystack ? (const char *)(intptr_t)haystack : "";
@@ -180,9 +132,7 @@
     }
     return false;
     ```)
-  (defn __tui-int->cstr [value : int]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-int->cstr [value : int] #fx{Unsafe} : cstr
     ```c
     char buf[64];
     snprintf(buf, sizeof(buf), "%lld", (long long)value);
@@ -192,9 +142,7 @@
   (defn tui-opts-make [color : int
                        cell_width : int
                        scrollback : int
-                       keybindings_file : cstr]
-    #fx{Unsafe}
-    : int
+                       keybindings_file : cstr] #fx{Unsafe} : int
     ```c
     typedef struct {
       int64_t color;
@@ -209,9 +157,7 @@
     opts->keybindings_file = keybindings_file ? strdup((const char *)(intptr_t)keybindings_file) : strdup("");
     return (int64_t)(intptr_t)opts;
     ```)
-  (defn __tui-opts-color [opts : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-opts-color [opts : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       int64_t color;
@@ -222,9 +168,7 @@
     NotebookTuiOpts *o = (NotebookTuiOpts *)(intptr_t)opts;
     return o ? o->color : 1;
     ```)
-  (defn __tui-opts-cell-width [opts : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-opts-cell-width [opts : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       int64_t color;
@@ -235,9 +179,7 @@
     NotebookTuiOpts *o = (NotebookTuiOpts *)(intptr_t)opts;
     return o ? o->cell_width : 0;
     ```)
-  (defn __tui-opts-scrollback [opts : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-opts-scrollback [opts : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       int64_t color;
@@ -248,9 +190,7 @@
     NotebookTuiOpts *o = (NotebookTuiOpts *)(intptr_t)opts;
     return o ? o->scrollback : 1000;
     ```)
-  (defn __tui-opts-keybindings-file [opts : int]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-opts-keybindings-file [opts : int] #fx{Unsafe} : cstr
     ```c
     typedef struct {
       int64_t color;
@@ -263,9 +203,7 @@
     ```)
   ;;; default-tui-opts -- default options for the command-mode notebook TUI.
   (defn default-tui-opts [] #fx{Unsafe} : int (tui-opts-make 1 0 1000 ""))
-  (defn __tui-node-cell-make [cell : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-node-cell-make [cell : int] #fx{Unsafe} : int
     ```c
     typedef struct { int64_t tag; int64_t prose; int64_t cell; } NotebookNode;
     NotebookNode *node = malloc(sizeof(*node));
@@ -279,30 +217,24 @@
   ;;; has to hand it a copy: sharing the original's list would leave the clipboard
   ;;; cell and the pasted cell both owning it, and cell-free would run over it
   ;;; twice.
-  (defn __tui-copy-cell [cell : int next_id : cstr next_source : cstr]
-    #fx{Unsafe}
-    : int
+  (defn __tui-copy-cell [cell : int
+                         next_id : cstr
+                         next_source : cstr] #fx{Unsafe} : int
     (cell-make next_id
       (cell-lang cell)
       next_source
       (attrs-copy (cell-attrs cell))
       (cell-start-line cell)
       (cell-end-line cell)))
-  (defn __tui-current-cell [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-current-cell [state : int] #fx{Unsafe} : int
     (__tui-list-nth (__tui-state-cells state) (__tui-state-focus state)))
-  (defn __tui-cells-have-id? [cells : int want : cstr]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-cells-have-id? [cells : int want : cstr] #fx{Unsafe} : bool
     (if (__tui-list-nil? cells)
       false
       (if (__tui-cstr-eq? (cell-id (__tui-head cells)) want)
         true
         (__tui-cells-have-id? (__tui-tail cells) want))))
-  (defn __tui-fresh-cell-id [cells : int]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-fresh-cell-id [cells : int] #fx{Unsafe} : cstr
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     typedef struct {
@@ -333,9 +265,7 @@
   ;;; not freeable -- half its cells were still live in the new one.  Editing in
   ;;; place means there is only ever one spine, and __tui-state-free owns it.
   ;;; __tui-append-node -- put new_node at the end, returning the (possibly new) head.
-  (defn __tui-append-node [nodes : int new_node : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-append-node [nodes : int new_node : int] #fx{Unsafe} : int
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     Cons *fresh = malloc(sizeof(*fresh));
@@ -349,9 +279,9 @@
     ```)
   ;;; __tui-insert-node-before -- splice new_node in ahead of the cell node with
   ;;; target_id, or append it when there is no such cell.
-  (defn __tui-insert-node-before [nodes : int target_id : cstr new_node : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-insert-node-before [nodes : int
+                                  target_id : cstr
+                                  new_node : int] #fx{Unsafe} : int
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     typedef struct { int64_t tag; int64_t prose; int64_t cell; } NotebookNode;
@@ -384,9 +314,9 @@
     ```)
   ;;; __tui-insert-node-after -- splice new_node in behind the cell node with
   ;;; target_id, or append it when there is no such cell.
-  (defn __tui-insert-node-after [nodes : int target_id : cstr new_node : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-insert-node-after [nodes : int
+                                 target_id : cstr
+                                 new_node : int] #fx{Unsafe} : int
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     typedef struct { int64_t tag; int64_t prose; int64_t cell; } NotebookNode;
@@ -421,9 +351,7 @@
   ;;; __tui-cons-free.  The removed cell is handed on to the clipboard, so only
   ;;; its node wrapper and cons cell are released here.  A missing target yields
   ;;; a 0 cell and leaves the list alone.
-  (defn __tui-delete-node-pair [nodes : int target_id : cstr]
-    #fx{Unsafe}
-    : int
+  (defn __tui-delete-node-pair [nodes : int target_id : cstr] #fx{Unsafe} : int
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     typedef struct { int64_t tag; int64_t prose; int64_t cell; } NotebookNode;
@@ -456,16 +384,14 @@
     ```)
   ;;; __tui-blank-cell -- a new empty cell with the next free id.  cell-make
   ;;; copies the id, so the one __tui-fresh-cell-id malloc'd is released here.
-  (defn __tui-blank-cell [state : int current : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-blank-cell [state : int current : int] #fx{Unsafe} : int
     (let [lang     (if (= current 0) 0 (cell-lang current))
           fresh_id (__tui-fresh-cell-id (__tui-state-cells state))
           made     (cell-make fresh_id lang "" (__tui-nil-value) 0 0)]
-      (do (__tui-cstr-free fresh_id) made)))
-  (defn __tui-cells-from-nodes-rev [nodes : int acc : int]
-    #fx{Unsafe}
-    : int
+      (do
+        (__tui-cstr-free fresh_id)
+        made)))
+  (defn __tui-cells-from-nodes-rev [nodes : int acc : int] #fx{Unsafe} : int
     (if (__tui-list-nil? nodes)
       acc
       (let [node (__tui-head nodes)]
@@ -474,9 +400,7 @@
             (__tui-cons (node-cell node) acc))
           (__tui-cells-from-nodes-rev (__tui-tail nodes) acc)))))
   ;;; __tui-reverse -- reverse a list, consuming its cons cells.
-  (defn __tui-reverse [lst : int acc : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-reverse [lst : int acc : int] #fx{Unsafe} : int
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     Cons *cur = (Cons *)(intptr_t)lst;
@@ -489,19 +413,13 @@
     }
     return out;
     ```)
-  (defn __tui-list-length [lst : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-list-length [lst : int] #fx{Unsafe} : int
     (if (__tui-list-nil? lst) 0 (+ 1 (__tui-list-length (__tui-tail lst)))))
-  (defn __tui-zero-list [count : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-zero-list [count : int] #fx{Unsafe} : int
     (if (<= count 0)
       (__tui-nil-value)
       (__tui-cons 0 (__tui-zero-list (- count 1)))))
-  (defn __tui-list-nth [lst : int idx : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-list-nth [lst : int idx : int] #fx{Unsafe} : int
     (if (__tui-list-nil? lst)
       0
       (if (<= idx 0)
@@ -513,9 +431,7 @@
   ;;; on every call and the callers replaced the state's list without freeing
   ;;; the old one -- so a whole spine leaked per keystroke that touched an
   ;;; output.  That was most of the 890 allocations tui_test was leaking.
-  (defn __tui-list-set [lst : int idx : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-list-set [lst : int idx : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     Cons *head = (Cons *)(intptr_t)lst;
@@ -528,16 +444,12 @@
     cur->head = value;
     return (int64_t)(intptr_t)head;
     ```)
-  (defn __tui-concat-lists [left : int right : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-concat-lists [left : int right : int] #fx{Unsafe} : int
     (if (__tui-list-nil? left)
       right
       (__tui-cons (__tui-head left)
         (__tui-concat-lists (__tui-tail left) right))))
-  (defn __tui-write-file [path : cstr text : cstr]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-write-file [path : cstr text : cstr] #fx{Unsafe} : bool
     ```c
     const char *dst = path ? (const char *)(intptr_t)path : "";
     const char *src = text ? (const char *)(intptr_t)text : "";
@@ -553,9 +465,7 @@
                           cells : int
                           bindings : int
                           session : int
-                          opts : int]
-    #fx{Unsafe}
-    : int
+                          opts : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -614,17 +524,13 @@
     ```)
   ;;; __tui-cons-free -- free one cons cell, leaving its head and tail alone.
   ;;; Returns 0 so it can sit in a `let` binding.
-  (defn __tui-cons-free [cell : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-cons-free [cell : int] #fx{Unsafe} : int
     ```c
     if (cell) free((void *)(intptr_t)cell);
     return 0;
     ```)
   ;;; __tui-spine-free -- free a cons spine, leaving the heads alone.
-  (defn __tui-spine-free [lst : int]
-    #fx{Unsafe}
-    : void
+  (defn __tui-spine-free [lst : int] #fx{Unsafe} : void
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     Cons *node = (Cons *)(intptr_t)lst;
@@ -638,9 +544,7 @@
   ;;; strings, the node list, the cell spine (the Cells belong to the nodes),
   ;;; the outputs, the output-hidden flags, the keybindings and the clipboard.
   ;;; The session is closed by the caller.  Safe on 0.
-  (defn __tui-state-free [state : int]
-    #fx{Unsafe}
-    : void
+  (defn __tui-state-free [state : int] #fx{Unsafe} : void
     (if (= state 0)
       (__tui-void)
       (do
@@ -652,9 +556,7 @@
         (nodes-free (__tui-state-nodes state))
         (__tui-state-free-shell state))))
   ;;; __tui-state-free-shell -- free the state's own strings and struct.
-  (defn __tui-state-free-shell [state : int]
-    #fx{Unsafe}
-    : void
+  (defn __tui-state-free-shell [state : int] #fx{Unsafe} : void
     ```c
     typedef struct {
       char *path;
@@ -687,16 +589,12 @@
     free(st);
     ```)
   ;;; __tui-void -- void no-op, so a cleanup-only `if` has void on both arms.
-  (defn __tui-void []
-    #fx{Unsafe}
-    : void
+  (defn __tui-void [] #fx{Unsafe} : void
     ```c
     return;
     ```)
   ;;; tui-opts-free -- release a TuiOpts.  Safe on 0.
-  (defn tui-opts-free [opts : int]
-    #fx{Unsafe}
-    : void
+  (defn tui-opts-free [opts : int] #fx{Unsafe} : void
     ```c
     typedef struct {
       int64_t color;
@@ -711,16 +609,12 @@
     ```)
   ;;; __tui-box-free -- release a Result box after taking its payload out.
   ;;; Returns 0 so it can sit in a `let` binding.
-  (defn __tui-box-free [r : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-box-free [r : int] #fx{Unsafe} : int
     ```c
     if (r) free((void *)(intptr_t)r);
     return 0;
     ```)
-  (defn __tui-state-cells [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-cells [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -745,9 +639,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->cells : 0;
     ```)
-  (defn __tui-state-outputs [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-outputs [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -772,9 +664,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->outputs : 0;
     ```)
-  (defn __tui-state-set-outputs [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-outputs [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -800,9 +690,7 @@
     if (st) st->outputs = value;
     return state;
     ```)
-  (defn __tui-state-set-cells [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-cells [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -828,9 +716,7 @@
     if (st) st->cells = value;
     return state;
     ```)
-  (defn __tui-state-set-nodes [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-nodes [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -856,9 +742,7 @@
     if (st) st->nodes = value;
     return state;
     ```)
-  (defn __tui-state-set-cell-count [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-cell-count [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -884,9 +768,7 @@
     if (st) st->cell_count = value;
     return state;
     ```)
-  (defn __tui-state-set-focus [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-focus [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -922,9 +804,7 @@
     }
     return state;
     ```)
-  (defn __tui-state-focus [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-focus [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -946,9 +826,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->focus : 0;
     ```)
-  (defn __tui-state-cell-count [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-cell-count [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -970,9 +848,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->cell_count : 0;
     ```)
-  (defn __tui-state-session [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-session [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -994,9 +870,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->session : 0;
     ```)
-  (defn __tui-state-bindings [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-bindings [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1018,9 +892,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->keybindings : 0;
     ```)
-  (defn __tui-state-path [state : int]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-state-path [state : int] #fx{Unsafe} : cstr
     ```c
     typedef struct {
       char *path;
@@ -1042,9 +914,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return (st && st->path) ? st->path : "";
     ```)
-  (defn __tui-state-nodes [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-nodes [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1066,9 +936,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->nodes : 0;
     ```)
-  (defn __tui-state-status [state : int]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-state-status [state : int] #fx{Unsafe} : cstr
     ```c
     typedef struct {
       char *path;
@@ -1090,9 +958,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return (st && st->status) ? st->status : "";
     ```)
-  (defn __tui-state-set-status [state : int value : cstr]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-status [state : int value : cstr] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1129,14 +995,12 @@
   ;;; over.  __tui-state-set-status copies its argument, so every call site that
   ;;; builds its message with __tui-str-concat has to release the original; this
   ;;; is that call plus the free.
-  (defn __tui-set-status-owned [state : int value : cstr]
-    #fx{Unsafe}
-    : int
+  (defn __tui-set-status-owned [state : int value : cstr] #fx{Unsafe} : int
     (let [out (__tui-state-set-status state value)]
-      (do (__tui-cstr-free value) out)))
-  (defn __tui-state-pending-effect [state : int]
-    #fx{Unsafe}
-    : int
+      (do
+        (__tui-cstr-free value)
+        out)))
+  (defn __tui-state-pending-effect [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1158,9 +1022,8 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->pending_effect : 0;
     ```)
-  (defn __tui-state-set-pending-effect [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-pending-effect [state : int
+                                        value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1183,9 +1046,7 @@
     if (st) st->pending_effect = value;
     return state;
     ```)
-  (defn __tui-state-exit-code [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-exit-code [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1210,9 +1071,9 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->exit_code : 0;
     ```)
-  (defn __tui-state-set-quit [state : int quit_requested : int exit_code : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-quit [state : int
+                              quit_requested : int
+                              exit_code : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1240,9 +1101,7 @@
     st->exit_code = exit_code;
     return state;
     ```)
-  (defn __tui-state-dirty [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-dirty [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1267,9 +1126,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->dirty : 0;
     ```)
-  (defn __tui-state-set-dirty [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-dirty [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1295,9 +1152,7 @@
     if (st) st->dirty = value;
     return state;
     ```)
-  (defn __tui-state-output-hidden [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-output-hidden [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1325,9 +1180,8 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->output_hidden : 0;
     ```)
-  (defn __tui-state-set-output-hidden [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-output-hidden [state : int
+                                       value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1356,9 +1210,7 @@
     if (st) st->output_hidden = value;
     return state;
     ```)
-  (defn __tui-state-search-query [state : int]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-state-search-query [state : int] #fx{Unsafe} : cstr
     ```c
     typedef struct {
       char *path;
@@ -1386,9 +1238,8 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return (st && st->search_query) ? st->search_query : "";
     ```)
-  (defn __tui-state-set-search-query [state : int value : cstr]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-search-query [state : int
+                                      value : cstr] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1419,9 +1270,7 @@
     st->search_query = value ? strdup((const char *)(intptr_t)value) : strdup("");
     return state;
     ```)
-  (defn __tui-state-help-visible [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-help-visible [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1449,9 +1298,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->help_visible : 0;
     ```)
-  (defn __tui-state-set-help-visible [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-help-visible [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1480,9 +1327,7 @@
     if (st) st->help_visible = value;
     return state;
     ```)
-  (defn __tui-state-clipboard [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-clipboard [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1507,9 +1352,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->clipboard : 0;
     ```)
-  (defn __tui-state-set-clipboard [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-clipboard [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1535,9 +1378,7 @@
     if (st) st->clipboard = value;
     return state;
     ```)
-  (defn __tui-state-quit-confirm [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-quit-confirm [state : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1562,9 +1403,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->quit_confirm : 0;
     ```)
-  (defn __tui-state-set-quit-confirm [state : int value : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-state-set-quit-confirm [state : int value : int] #fx{Unsafe} : int
     ```c
     typedef struct {
       char *path;
@@ -1590,9 +1429,7 @@
     if (st) st->quit_confirm = value;
     return state;
     ```)
-  (defn __tui-state-quit? [state : int]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-state-quit? [state : int] #fx{Unsafe} : bool
     ```c
     typedef struct {
       char *path;
@@ -1614,9 +1451,7 @@
     NotebookTuiState *st = (NotebookTuiState *)(intptr_t)state;
     return st ? st->quit_requested != 0 : true;
     ```)
-  (defn __tui-binding-action [bindings : int key : cstr]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-binding-action [bindings : int key : cstr] #fx{Unsafe} : cstr
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     typedef struct { char *key; char *action; } NotebookKeyBinding;
@@ -1629,9 +1464,7 @@
     }
     return "";
     ```)
-  (defn __tui-binding-has-prefix [bindings : int key : cstr]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-binding-has-prefix [bindings : int key : cstr] #fx{Unsafe} : bool
     ```c
     typedef struct { int64_t head; int64_t tail; } Cons;
     typedef struct { char *key; char *action; } NotebookKeyBinding;
@@ -1648,9 +1481,7 @@
   ;;; result is owned by the caller; every intermediate is consumed on the way.
   ;;; `elapsed` is only part of the success message, so the other two branches
   ;;; release it before building their own.
-  (defn __tui-output-message [cell : int output : int]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-output-message [cell : int output : int] #fx{Unsafe} : cstr
     (let [cell-name (cell-id cell)
           elapsed   (__tui-int->cstr (cell-output-elapsed-ms output))]
       (if (= (cell-output-status output) 0)
@@ -1666,16 +1497,14 @@
               (__tui-concat-owned (__tui-own cell-name)
                 (__tui-concat-owned (__tui-own ": ")
                   (__tui-own (cell-output-error-msg output))))))))))
-  (defn __tui-cell-matches-query? [cell : int output : int query : cstr]
-    #fx{Unsafe}
-    : bool
+  (defn __tui-cell-matches-query? [cell : int
+                                   output : int
+                                   query : cstr] #fx{Unsafe} : bool
     (or (__tui-cstr-contains-ci? (cell-source cell) query)
       (__tui-cstr-contains-ci? (cell-output-stdout output) query)
       (__tui-cstr-contains-ci? (cell-output-value-repr output) query)
       (__tui-cstr-contains-ci? (cell-output-error-msg output) query)))
-  (defn __tui-wrap-index [idx : int count : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-wrap-index [idx : int count : int] #fx{Unsafe} : int
     ```c
     int64_t n = count;
     int64_t i = idx;
@@ -1690,9 +1519,7 @@
                           idx : int
                           step : int
                           count : int
-                          remaining : int]
-    #fx{Unsafe}
-    : int
+                          remaining : int] #fx{Unsafe} : int
     (if (or (<= remaining 0) (__tui-cstr-empty? query))
       -1
       (let [wrapped (__tui-wrap-index idx count)
@@ -1707,9 +1534,7 @@
             step
             count
             (- remaining 1))))))
-  (defn __tui-read-search-query []
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-read-search-query [] #fx{Unsafe} : cstr
     ```c
     const char *override = getenv("TURNB_TEST_SEARCH_QUERY");
     if (override) return strdup(override);
@@ -1725,9 +1550,10 @@
     }
     return strdup(buf);
     ```)
-  (defn __tui-search [state : int query : cstr step : int from-current? : bool]
-    #fx{Unsafe}
-    : int
+  (defn __tui-search [state : int
+                      query : cstr
+                      step : int
+                      from-current? : bool] #fx{Unsafe} : int
     (let [count (__tui-state-cell-count state)]
       (if (or (<= count 0) (__tui-cstr-empty? query))
         (__tui-state-set-status state "no active search")
@@ -1746,7 +1572,8 @@
               (__tui-str-concat "no matches for " query))
             (do
               (__tui-state-set-focus state found)
-              (__tui-set-status-owned state (__tui-str-concat "search: " query))))))))
+              (__tui-set-status-owned state
+                (__tui-str-concat "search: " query))))))))
   ;;; __tui-rebuild-state -- swap in a new node list and recompute everything
   ;;; derived from it.  `status` is owned by this function; every caller passes a
   ;;; freshly built message.  The three lists being replaced are dropped here:
@@ -1758,9 +1585,7 @@
                              new_nodes : int
                              focus_idx : int
                              status : cstr
-                             dirty_value : int]
-    #fx{Unsafe}
-    : int
+                             dirty_value : int] #fx{Unsafe} : int
     (let [new_cells     (cells-assign-ids (__tui-reverse (__tui-cells-from-nodes-rev new_nodes
                                                            (__tui-nil-value))
                                             (__tui-nil-value)))
@@ -1788,9 +1613,7 @@
         (__tui-state-set-help-visible state 0)
         (__tui-state-set-quit-confirm state 0)
         (__tui-set-status-owned state status))))
-  (defn __tui-edit-source [source : cstr]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-edit-source [source : cstr] #fx{Unsafe} : cstr
     ```c
     /* __tur_include__: #include <unistd.h> */
     const char *override = getenv("TURNB_TEST_EDITOR_TEXT");
@@ -1835,9 +1658,7 @@
     buf[got] = '\0';
     return buf;
     ```)
-  (defn __tui-run-current [state : int move-next? : bool]
-    #fx{Unsafe}
-    : int
+  (defn __tui-run-current [state : int move-next? : bool] #fx{Unsafe} : int
     (let [idx    (__tui-state-focus state)
           cell   (__tui-list-nth (__tui-state-cells state) idx)
           output (eval-cell (__tui-state-session state) cell 0)
@@ -1853,9 +1674,7 @@
         (if (and move-next? (< (+ idx 1) (__tui-state-cell-count state)))
           (action-dispatch state "cell-next")
           state))))
-  (defn __tui-run-all [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-run-all [state : int] #fx{Unsafe} : int
     (do
       (outputs-free (__tui-state-outputs state))
       (session-reset (__tui-state-session state))
@@ -1864,9 +1683,7 @@
       (__tui-state-set-quit-confirm state 0)
       (__tui-state-set-status state "reran notebook")
       state))
-  (defn __tui-save [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-save [state : int] #fx{Unsafe} : int
     (let [path (__tui-state-path state)]
       (if (__tui-cstr-empty? path)
         (__tui-state-set-status state "save unavailable for in-memory notebook")
@@ -1883,9 +1700,7 @@
                 (__tui-set-status-owned state (__tui-str-concat "saved " path)))
               (__tui-set-status-owned state
                 (__tui-str-concat "failed to save " path))))))))
-  (defn __tui-edit-current [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-edit-current [state : int] #fx{Unsafe} : int
     (let [current (__tui-current-cell state)]
       (if (= current 0)
         (__tui-state-set-status state "no cell selected to edit")
@@ -1923,9 +1738,7 @@
                               (cell-id current))))]
                 (__tui-cstr-free edited)
                 out)))))))
-  (defn __tui-add-cell [state : int above? : bool]
-    #fx{Unsafe}
-    : int
+  (defn __tui-add-cell [state : int above? : bool] #fx{Unsafe} : int
     (let [current     (__tui-current-cell state)
           new_cell    (__tui-blank-cell state current)
           new_node    (__tui-node-cell-make new_cell)
@@ -1946,9 +1759,7 @@
         (if (= current 0) 0 next_focus)
         (__tui-str-concat "inserted " (cell-id new_cell))
         1)))
-  (defn __tui-delete-current [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-delete-current [state : int] #fx{Unsafe} : int
     (let [current (__tui-current-cell state)]
       (if (= current 0)
         (__tui-state-set-status state "no cell selected to delete")
@@ -1969,9 +1780,7 @@
                 (__tui-state-focus state)
                 (__tui-str-concat "deleted " (cell-id current))
                 1)))))))
-  (defn __tui-paste-cell [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-paste-cell [state : int] #fx{Unsafe} : int
     (let [clip    (__tui-state-clipboard state)
           current (__tui-current-cell state)]
       (if (= clip 0)
@@ -1994,9 +1803,7 @@
                            (__tui-concat-owned (__tui-own "pasted ") fresh_id)
                            1)]
           out))))
-  (defn __tui-request-quit [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-request-quit [state : int] #fx{Unsafe} : int
     (if (= (__tui-state-dirty state) 1)
       (if (= (__tui-state-quit-confirm state) 1)
         (do
@@ -2009,9 +1816,7 @@
       (do
         (__tui-state-set-quit state 1 0)
         (__tui-state-set-status state "quit"))))
-  (defn __tui-search-prompt [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-search-prompt [state : int] #fx{Unsafe} : int
     (do
       (__tui-state-set-status state "/")
       (__tui-render state)
@@ -2028,25 +1833,17 @@
                         (__tui-search state query 1 true)))]
             (__tui-cstr-free query)
             out)))))
-  (defn __tui-search-next [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-search-next [state : int] #fx{Unsafe} : int
     (__tui-search state (__tui-state-search-query state) 1 false))
-  (defn __tui-search-prev [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-search-prev [state : int] #fx{Unsafe} : int
     (__tui-search state (__tui-state-search-query state) -1 false))
-  (defn __tui-toggle-help [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-toggle-help [state : int] #fx{Unsafe} : int
     (let [next (if (= (__tui-state-help-visible state) 1) 0 1)]
       (do
         (__tui-state-set-help-visible state next)
         (__tui-state-set-status state
           (if (= next 1) "help overlay" "command mode")))))
-  (defn __tui-toggle-output [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-toggle-output [state : int] #fx{Unsafe} : int
     (let [idx     (__tui-state-focus state)
           hidden  (__tui-state-output-hidden state)
           next    (if (= (__tui-list-nth hidden idx) 1) 0 1)
@@ -2055,9 +1852,7 @@
         (__tui-state-set-output-hidden state updated)
         (__tui-state-set-status state
           (if (= next 1) "hid output" "showed output")))))
-  (defn __tui-apply-effect [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-apply-effect [state : int] #fx{Unsafe} : int
     (let [effect (__tui-state-pending-effect state)
           _      (__tui-state-set-pending-effect state 0)]
       (if (= effect 1)
@@ -2091,9 +1886,7 @@
                                   (if (= effect 15)
                                     (__tui-toggle-output state)
                                     state)))))))))))))))))
-  (defn __tui-render [state : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-render [state : int] #fx{Unsafe} : int
     ```c
     /* __tur_include__: #include <sys/ioctl.h> */
     /* __tur_include__: #include <unistd.h> */
@@ -2335,9 +2128,9 @@
   ;;; loop; the returned prefix is owned by the caller, so every path builds it
   ;;; with __tui-own / __tui-concat-owned and the branches that do not hand
   ;;; `combo` back release it.
-  (defn __tui-handle-key [state : int pending : cstr key : cstr]
-    #fx{Unsafe}
-    : cstr
+  (defn __tui-handle-key [state : int
+                          pending : cstr
+                          key : cstr] #fx{Unsafe} : cstr
     (if (= (__tui-state-help-visible state) 1)
       (do
         (__tui-state-set-help-visible state 0)
@@ -2375,13 +2168,13 @@
   ;;; __tui-loop -- read keys until the state asks to quit.  Each iteration owns
   ;;; the pending prefix __tui-handle-key returned and releases it once the next
   ;;; one has been built.
-  (defn __tui-loop [state : int pending : cstr]
-    #fx{Unsafe}
-    : int
+  (defn __tui-loop [state : int pending : cstr] #fx{Unsafe} : int
     (do
       (__tui-render state)
       (if (__tui-state-quit? state)
-        (do (__tui-cstr-free pending) (__tui-ok (__tui-state-exit-code state)))
+        (do
+          (__tui-cstr-free pending)
+          (__tui-ok (__tui-state-exit-code state)))
         ;; term-read-key hands back a fresh string for every keystroke, and
         ;; __tui-handle-key only ever copies it, so it is ours to release.
         (let [key          (term-read-key)
@@ -2393,9 +2186,7 @@
   ;;; front of them when opts names one.  __tui-concat-lists copies the left
   ;;; spine and shares the heads, so the loaded spine (but not the bindings it
   ;;; points at, which the merged list now owns) and the Result box are dropped.
-  (defn __tui-load-bindings [opts : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-load-bindings [opts : int] #fx{Unsafe} : int
     (let [path (__tui-opts-keybindings-file opts)]
       (if (__tui-cstr-empty? path)
         (__tui-ok (default-keybindings))
@@ -2409,9 +2200,9 @@
             (let [message (__tui-result-err-val loaded)]
               (__tui-box-free loaded)
               (__tui-err message)))))))
-  (defn __tui-run-with-path [path : cstr nodes : int opts : int]
-    #fx{Unsafe}
-    : int
+  (defn __tui-run-with-path [path : cstr
+                             nodes : int
+                             opts : int] #fx{Unsafe} : int
     (let [cells           (cells-assign-ids (__tui-reverse (__tui-cells-from-nodes-rev nodes
                                                              (__tui-nil-value))
                                               (__tui-nil-value)))
@@ -2440,9 +2231,7 @@
                 (__tui-state-free state)
                 result)))))))
   ;;; tui-run -- parse a notebook file and launch the command-mode TUI.
-  (defn tui-run [path : cstr opts : int]
-    #fx{Unsafe}
-    : int
+  (defn tui-run [path : cstr opts : int] #fx{Unsafe} : int
     (let [parsed (parse-file path)]
       (if (not (__tui-result-ok? parsed))
         (__tui-err "failed to parse notebook file")
@@ -2450,7 +2239,5 @@
               _box  (__tui-box-free parsed)]
           (__tui-run-with-path path nodes opts)))))
   ;;; tui-run-nodes -- launch the command-mode TUI with an already-parsed node list.
-  (defn tui-run-nodes [nodes : int opts : int]
-    #fx{Unsafe}
-    : int
+  (defn tui-run-nodes [nodes : int opts : int] #fx{Unsafe} : int
     (__tui-run-with-path "" nodes opts))) ;; end defmodule notebook/tui
